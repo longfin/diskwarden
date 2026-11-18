@@ -137,9 +137,25 @@ impl Warden {
         self.path(id, "md")
     }
 
-    /// Per-item actions relevant to this proposal (tool installed + Mole mentions it).
-    pub fn actions_for(&self, p: &Proposal) -> Vec<actions::Match> {
+    /// Per-item actions relevant to this proposal (tool installed + Mole saw
+    /// its data), without probing. Fast; use for rendering and permission checks.
+    pub fn offered(&self, p: &Proposal) -> Vec<actions::Match> {
         actions::relevant(&p.digest, actions::tool_available)
+    }
+
+    /// Per-item actions worth offering now: the tool is installed, Mole saw
+    /// its data, and a read-only probe doesn't say there's nothing to do.
+    /// Probes run tools (`docker system df`, `brew cleanup -n`, …): seconds, not ms.
+    pub fn actions_for(&self, p: &Proposal) -> Vec<actions::Match> {
+        let prober = crate::probe::Prober::default();
+        actions::relevant(&p.digest, actions::tool_available)
+            .into_iter()
+            .map(|mut m| {
+                m.estimate = prober.estimate(&m);
+                m
+            })
+            .filter(|m| !m.estimate.is_some_and(|e| e.is_empty()))
+            .collect()
     }
 
     // ------------------------------------------------------------ tray presence
@@ -277,9 +293,11 @@ impl Warden {
 
     pub fn save(&self, p: &Proposal) -> Result<()> {
         save_json(&self.path(&p.id, "json"), p)?;
+        // Unprobed: saving must stay fast and side-effect free. `show` / the
+        // review window render with probes.
         write_atomic(
             &self.report_md(&p.id),
-            &report::markdown(p, &self.actions_for(p)),
+            &report::markdown(p, &self.offered(p)),
         )
     }
 
@@ -470,13 +488,23 @@ impl Warden {
         ));
         let root = disk::root();
         let before = disk::usage(&root)?.0 as i64;
-        let (exit, output) = if attached {
+        // Interactive pickers need the terminal; everything else is captured so
+        // we can read what the tool says it reclaimed (and echo it in the CLI).
+        let (exit, output) = if attached && a.interactive {
             (cmd.status()?.code(), String::new())
         } else {
             let o = run_with_timeout(cmd, std::time::Duration::from_secs(1800))?;
-            (o.status.code(), mole::combined(&o))
+            let out = mole::combined(&o);
+            if attached {
+                print!("{out}");
+            }
+            (o.status.code(), out)
         };
-        let freed = disk::usage(&root)?.0 as i64 - before;
+        let host_delta = disk::usage(&root)?.0 as i64 - before;
+        // Docker frees space inside its VM disk, invisible to the host delta:
+        // trust the tool's own "reclaimed" figure when it gives one.
+        let freed = crate::probe::parse_reclaimed(&output)
+            .map_or(host_delta, |r| (r as i64).max(host_delta));
         let record =
             serde_json::json!({"ts": ts(now()), "id": a.id, "exit": exit, "freed_bytes": freed});
         let mut f = OpenOptions::new()

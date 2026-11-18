@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[a-zA-Z]").unwrap());
 static SIZE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([\d.]+)\s*(TB|GB|MB|KB|B)\b").unwrap());
+    LazyLock::new(|| Regex::new(r"([\d.]+)\s*(TB|GB|MB|KB|kB|B)\b").unwrap());
 
 pub fn strip_ansi(s: &str) -> String {
     ANSI.replace_all(s, "").into_owned()
@@ -30,7 +30,7 @@ pub fn parse_size(s: &str) -> f64 {
         "TB" => 1e12,
         "GB" => 1e9,
         "MB" => 1e6,
-        "KB" => 1e3,
+        "KB" | "kB" => 1e3, // Mole says KB, Docker says kB
         _ => 1.0,
     };
     n * unit

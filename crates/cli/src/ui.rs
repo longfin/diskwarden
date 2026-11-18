@@ -30,6 +30,8 @@ enum Ev {
         freed: Option<String>,
         reload: bool,
     },
+    /// After a run: the actions still worth offering, with fresh estimates.
+    Keep(Vec<(String, String)>),
 }
 
 pub fn run(s: Warden, id: &str) -> Result<()> {
@@ -46,6 +48,7 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
     // Opened from a notification or the tray: come to the front.
     window.set_focus();
 
+    let probe_proxy = proxy.clone();
     let ipc = {
         let (s, pid) = (s.clone(), pid.clone());
         move |req: wry::http::Request<String>| handle(&s, &pid, req.body(), &proxy)
@@ -61,6 +64,8 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
     };
     #[cfg(not(target_os = "linux"))]
     let webview = builder.build(&window)?;
+    // The page is up instantly with "확인 중…"; probes (seconds) fill it in.
+    reprobe(&s, &shown(&pid), &probe_proxy);
 
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
@@ -90,6 +95,9 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
                 );
                 let _ = webview.evaluate_script(&js);
             }
+            Event::UserEvent(Ev::Keep(keep)) => {
+                let _ = webview.evaluate_script(&format!("__ms.keep({})", json!(keep)));
+            }
             _ => {}
         }
     });
@@ -99,9 +107,28 @@ fn shown(pid: &Shown) -> String {
     pid.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
+/// Probe in the background and push the result to the page (`__ms.keep`).
+fn reprobe(s: &Arc<Warden>, pid: &str, proxy: &EventLoopProxy<Ev>) {
+    let (s, pid, proxy) = (s.clone(), pid.to_string(), proxy.clone());
+    thread::spawn(move || {
+        if let Ok(p) = s.get(&pid) {
+            let keep = s
+                .actions_for(&p)
+                .into_iter()
+                .map(|m| {
+                    let label = m.estimate.map(|e| e.label()).unwrap_or_default();
+                    (m.action.id.to_string(), label)
+                })
+                .collect();
+            let _ = proxy.send_event(Ev::Keep(keep));
+        }
+    });
+}
+
+/// Unprobed, so the window opens immediately; see [`reprobe`].
 fn render(s: &Warden, pid: &str) -> Result<String> {
     let p = s.get(pid)?;
-    Ok(report::page(&p, &s.actions_for(&p)))
+    Ok(report::page(&p, &s.offered(&p)))
 }
 
 fn free_now() -> String {
@@ -138,7 +165,8 @@ fn handle(s: &Arc<Warden>, shown_pid: &Shown, body: &str, proxy: &EventLoopProxy
             match cmd.as_str() {
                 "preview" | "run" | "terminal" => {
                     let p = s.get(&pid)?;
-                    let offered = s.actions_for(&p);
+                    // Permission = catalog + relevant to this proposal (no probe: fast).
+                    let offered = s.offered(&p);
                     let a = allowed(&offered, &id)?.action;
                     match cmd.as_str() {
                         "preview" => {
@@ -161,6 +189,9 @@ fn handle(s: &Arc<Warden>, shown_pid: &Shown, body: &str, proxy: &EventLoopProxy
                                 text,
                                 Some(gb(r.freed_bytes.max(0) as f64)),
                             );
+                            // Re-probe: one prune can empty its siblings
+                            // (e.g. image prune also clears dangling images).
+                            reprobe(&s, &pid, &proxy);
                         }
                         _ => {
                             open_terminal(a.id)?;

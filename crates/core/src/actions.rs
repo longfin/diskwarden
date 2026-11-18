@@ -259,6 +259,8 @@ pub struct Match {
     /// The Mole line that triggered it.
     pub evidence: String,
     pub bytes: f64,
+    /// What the tool says this action would free (filled by [`crate::probe`]).
+    pub estimate: Option<crate::probe::Estimate>,
 }
 
 /// Actions relevant to this digest whose tool passes `available`.
@@ -286,12 +288,13 @@ pub fn relevant(d: &Digest, available: impl Fn(&str) -> bool) -> Vec<Match> {
                 action: a,
                 evidence: hit.0.clone(),
                 bytes: hit.1,
+                estimate: None,
             })
         })
         .collect()
 }
 
-fn expand(arg: &str) -> String {
+pub fn expand(arg: &str) -> String {
     match arg.strip_prefix("~/") {
         Some(rest) => dirs::home_dir()
             .unwrap_or_default()

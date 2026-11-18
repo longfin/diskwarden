@@ -42,6 +42,26 @@ pub fn evidence(m: &Match) -> String {
     }
 }
 
+/// One line on how much and according to whom: the probe's estimate with its
+/// source, otherwise the Mole line the action was matched on.
+pub fn basis(m: &Match) -> String {
+    match m.estimate {
+        Some(e) if e.upper_bound => {
+            format!("{} · {} 기준, 실제는 더 적을 수 있음", e.label(), e.source)
+        }
+        Some(e) if !e.label().is_empty() => format!("{} · {} 기준", e.label(), e.source),
+        _ => format!("근거(Mole): {}", evidence(m)),
+    }
+}
+
+fn est_span(m: &Match) -> String {
+    // Unprobed pages show a placeholder that `__ms.keep` fills or hides.
+    let label = m
+        .estimate
+        .map_or_else(|| "확인 중…".to_string(), |e| esc(&e.label()));
+    format!(r#"<span class="est">{label}</span>"#)
+}
+
 pub fn markdown(p: &Proposal, actions: &[Match]) -> String {
     let (j, d) = (&p.judgment, &p.digest);
     let mut l = vec![
@@ -75,12 +95,12 @@ pub fn markdown(p: &Proposal, actions: &[Match]) -> String {
             let a = m.action;
             let tag = if a.interactive { ", 터미널" } else { "" };
             format!(
-                "- [{}{tag}] {} — `diskwarden run {}`  ({}) · 근거: {}",
+                "- [{}{tag}] {} — `diskwarden run {}`  ({}) · {}",
                 risk(a.risk),
                 a.title,
                 a.id,
                 display(a.run),
-                evidence(m)
+                basis(m)
             )
         }));
     }
@@ -164,6 +184,7 @@ h1{font-size:19px;margin:0 0 2px} h2{font-size:12px;margin:26px 0 8px;color:var(
 .act pre{grid-column:1/3;margin:6px 0 0;max-height:220px;overflow:auto;background:var(--code);padding:8px;border-radius:6px;font-size:12px;white-space:pre-wrap;display:none}
 .act pre.show{display:block}
 .badge{font-size:11px;padding:1px 6px;border-radius:9px;border:1px solid currentColor;margin-left:6px;font-weight:500}
+.est{font-size:12.5px;font-weight:600;margin-left:8px;color:var(--accent);font-variant-numeric:tabular-nums}
 .badge.safe{color:var(--accent)} .badge.caution{color:var(--warn)}
 button{font:inherit;font-size:13px;padding:5px 11px;border-radius:7px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;white-space:nowrap}
 button:hover:not(:disabled){border-color:var(--dim)}
@@ -194,7 +215,12 @@ function send(cmd,id,cb){ if(busy) return; busy=true; setBusy(true); const req=+
 function setBusy(b){ $$('button[data-cmd]').forEach(x=>{ if(!x.dataset.locked) x.disabled=b; }); }
 function toast(t){ const el=$('.toast'); el.textContent=t; el.classList.add('show'); setTimeout(()=>el.classList.remove('show'),2600); }
 window.__ms={ done(req,ok,text,freed){ busy=false; setBusy(false); const cb=pending[req]; delete pending[req]; if(cb) cb(ok,text,freed); },
-  free(t){ const el=$('#free'); if(el) el.textContent=t; } };
+  free(t){ const el=$('#free'); if(el) el.textContent=t; },
+  // Re-probed after a run: drop cards with nothing left, refresh estimates.
+  keep(list){ const m=new Map(list);
+    $$('.act').forEach(c=>{ if(c.classList.contains('gone')) return;
+      if(!m.has(c.dataset.id)){ c.classList.add('gone'); setTimeout(()=>{ c.remove(); if(!$('.act')) $('#acts-empty').hidden=false; },600); return; }
+      const e=$('.est',c), l=m.get(c.dataset.id); if(e){ e.textContent=l||''; e.hidden=!l; } }); } };
 function arm(btn,label,go){ if(btn.classList.contains('armed')){ btn.classList.remove('armed'); btn.textContent=label; go(); return; }
   btn.classList.add('armed'); btn.textContent='확인: 실행'; setTimeout(()=>{ if(btn.classList.contains('armed')){ btn.classList.remove('armed'); btn.textContent=label; } },3500); }
 $$('.act').forEach(card=>{
@@ -281,15 +307,16 @@ pub fn page(p: &Proposal, actions: &[Match]) -> String {
                 r#"<button data-cmd="run" class="primary">실행</button>"#
             };
             format!(
-                r#"<div class="act" data-id="{id}" data-title="{title}"><div><span class="t">{title}</span><span class="badge {rk}">{rk}</span>{failed}</div>
+                r#"<div class="act" data-id="{id}" data-title="{title}"><div><span class="t">{title}</span>{est}<span class="badge {rk}">{rk}</span>{failed}</div>
 <div class="btns">{preview}{run}</div>
-<div class="dim">{note}{note_sep}근거(Mole): {ev}<br><code>{cmd}</code></div><pre></pre></div>"#,
+<div class="dim">{note}{note_sep}{basis}<br><code>{cmd}</code></div><pre></pre></div>"#,
                 id = a.id,
                 title = esc(a.title),
+                est = est_span(m),
                 rk = risk(a.risk),
                 note = esc(a.note),
                 note_sep = if a.note.is_empty() { "" } else { " · " },
-                ev = esc(&evidence(m)),
+                basis = esc(&basis(m)),
                 cmd = esc(&display(a.run)),
             )
         })

@@ -104,7 +104,7 @@ fn main() -> Result<()> {
             for m in ms {
                 let a = m.action;
                 println!(
-                    "{:<26} [{}{}] {}\n{:<26}   $ {}\n{:<26}   근거: {}",
+                    "{:<26} [{}{}] {}\n{:<26}   $ {}\n{:<26}   {}",
                     a.id,
                     if a.risk == Risk::Safe {
                         "safe"
@@ -116,7 +116,7 @@ fn main() -> Result<()> {
                     "",
                     display(a.run),
                     "",
-                    report::evidence(&m)
+                    report::basis(&m)
                 );
             }
         }
