@@ -286,8 +286,9 @@ fn hhmm(ts: &str) -> &str {
     ts.get(11..16).unwrap_or(ts)
 }
 
-/// The review window's page.
-pub fn page(p: &Proposal, actions: &[Match]) -> String {
+/// The review window's page. `free_now` is the current free space; the
+/// proposal's own figure is from scan time and goes stale as you clean.
+pub fn page(p: &Proposal, actions: &[Match], free_now: Option<u64>) -> String {
     let (j, d) = (&p.judgment, &p.digest);
     let max = d.sections.iter().map(|s| s.bytes).fold(1.0, f64::max);
     let acts: String = actions
@@ -425,7 +426,7 @@ pub fn page(p: &Proposal, actions: &[Match]) -> String {
 <div class=head><div><h1>디스크 정리</h1><div class=dim>{id} · {created} · 트리거: {reason} · Mole {mv}</div></div>
 <button id=rescan data-cmd=rescan title="mo clean --dry-run 을 다시 돌립니다 (삭제 안 함)">다시 스캔</button></div>
 <div class=kpis><div><span class=dim>Mole 전체 계획</span><b>{pot}</b><span class=dim>{items} items</span></div>
-<div><span class=dim>여유 공간</span><b id=free>{free}</b><span class=dim>{trend}</span></div>
+<div><span class=dim>여유 공간 (지금)</span><b id=free>{free}</b><span class=dim>스캔 시 {free_scan} · 추세 {trend}</span></div>
 <div><span class=dim>판단</span><b class="v-{verdict}">{verdict}</b><span class=dim>{engine}</span></div></div>
 <div class=card>{summary}</div>
 <h2>바로 실행 (건별)</h2>{acts_block}
@@ -439,7 +440,8 @@ pub fn page(p: &Proposal, actions: &[Match]) -> String {
         mv = esc(&d.mole_version),
         pot = gb(d.potential_bytes),
         items = d.potential_items,
-        free = gb(p.disk.free as f64),
+        free = gb(free_now.unwrap_or(p.disk.free) as f64),
+        free_scan = gb(p.disk.free as f64),
         trend = esc(&trend(p)),
         engine = esc(&j.engine),
         summary = esc(&j.summary_ko),
@@ -474,7 +476,7 @@ mod tests {
         let mut p = crate::warden::tests::proposal("p", ts(now()));
         let ms = relevant(&p.digest, |_| true);
         let card = |html: &str, id: &str| html.contains(&format!(r#"data-id="{id}""#));
-        assert!(card(&page(&p, &ms), "npm-cache"));
+        assert!(card(&page(&p, &ms, None), "npm-cache"));
 
         let run = |id: &str, exit| ActionDone {
             id: id.into(),
@@ -484,7 +486,7 @@ mod tests {
         };
         p.actions_done.push(run("npm-cache", Some(0)));
         p.actions_done.push(run("docker-build-cache", Some(1)));
-        let html = page(&p, &ms);
+        let html = page(&p, &ms, None);
         assert!(!card(&html, "npm-cache"), "succeeded → removed");
         assert!(
             html.contains("✓ npm 캐시 비우기") && html.contains("4.46GB"),
