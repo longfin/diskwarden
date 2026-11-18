@@ -49,6 +49,7 @@ impl Estimate {
 
     pub fn label(&self) -> String {
         match (self.bytes, self.count) {
+            (Some(b), Some(c)) if self.upper_bound => format!("최대 {} · {c}개", gb(b)),
             (Some(b), _) if self.upper_bound => format!("최대 {}", gb(b)),
             (Some(b), _) => format!("예상 {}", gb(b)),
             (None, Some(c)) => format!("{c}개"),
@@ -64,6 +65,9 @@ enum Probe {
     /// `docker system df` reclaimable for one type; `bool` = upper bound only.
     DockerDf(&'static str, bool),
     DockerDangling,
+    /// Exactly what `image prune -a --filter until=720h` targets: images older
+    /// than 30 days that no container (running or stopped) uses.
+    DockerOldImages,
     BrewCleanup,
     BrewAutoremove,
     /// Size of a directory (`~/` expanded); missing = nothing to do.
@@ -76,7 +80,9 @@ fn probe_for(id: &str) -> Probe {
     match id {
         "docker-build-cache" => Probe::DockerDf("Build Cache", false),
         "docker-stopped-containers" => Probe::DockerDf("Containers", false),
-        "docker-old-images" => Probe::DockerDf("Images", true),
+        // Not `docker system df` Images: that counts every unused image, while
+        // this action only removes those older than 30 days.
+        "docker-old-images" => Probe::DockerOldImages,
         "docker-dangling-images" => Probe::DockerDangling,
         "brew-cleanup" => Probe::BrewCleanup,
         "brew-autoremove" => Probe::BrewAutoremove,
@@ -94,9 +100,27 @@ fn probe_for(id: &str) -> Probe {
 #[derive(Default)]
 pub struct Prober {
     docker_df: OnceCell<Option<HashMap<String, f64>>>,
+    used_images: OnceCell<Option<String>>,
 }
 
 impl Prober {
+    /// `sha256:<id>` of every image a container (running or stopped) uses:
+    /// `image prune` never removes those, so they never count as reclaimable.
+    fn used_images(&self) -> Option<&str> {
+        self.used_images
+            .get_or_init(|| {
+                let containers = output(&["docker", "ps", "-a", "-q"])?;
+                let ids: Vec<&str> = containers.split_whitespace().collect();
+                if ids.is_empty() {
+                    return Some(String::new());
+                }
+                let mut argv = vec!["docker", "inspect", "--format", "{{.Image}}"];
+                argv.extend(&ids);
+                output(&argv)
+            })
+            .as_deref()
+    }
+
     pub fn estimate(&self, m: &Match) -> Option<Estimate> {
         match probe_for(m.action.id) {
             Probe::MoleLine => (m.bytes > 0.0).then(|| Estimate::bytes(m.bytes, "Mole")),
@@ -112,15 +136,41 @@ impl Prober {
                     source: "docker system df",
                 })
             }
-            Probe::DockerDangling => output(&[
-                "docker",
-                "images",
-                "-f",
-                "dangling=true",
-                "--format",
-                "{{.Size}}",
-            ])
-            .map(|t| parse_sizes(&t)),
+            Probe::DockerDangling => {
+                let list = output(&[
+                    "docker",
+                    "images",
+                    "-f",
+                    "dangling=true",
+                    "--format",
+                    "{{.ID}}\t{{.Size}}",
+                ])?;
+                let (bytes, count) = unused_images(&list, self.used_images()?);
+                Some(Estimate {
+                    bytes: Some(bytes),
+                    count: Some(count),
+                    upper_bound: false,
+                    source: "docker images (태그 없음, 미사용)",
+                })
+            }
+            Probe::DockerOldImages => {
+                let list = output(&[
+                    "docker",
+                    "images",
+                    "--filter",
+                    "until=720h",
+                    "--format",
+                    "{{.ID}}\t{{.Size}}",
+                ])?;
+                let (bytes, count) = unused_images(&list, self.used_images()?);
+                // Image sizes include shared layers, so the sum is an upper bound.
+                Some(Estimate {
+                    bytes: Some(bytes),
+                    count: Some(count),
+                    upper_bound: true,
+                    source: "docker images (30일+, 미사용)",
+                })
+            }
             Probe::BrewCleanup => output(&["brew", "cleanup", "-n"])
                 .map(|t| Estimate::bytes(parse_brew_cleanup(&t), "brew cleanup -n")),
             Probe::BrewAutoremove => output(&["brew", "autoremove", "-n"]).map(|t| Estimate {
@@ -172,6 +222,32 @@ pub fn parse_sizes(text: &str) -> Estimate {
         upper_bound: false,
         source: "docker images",
     }
+}
+
+/// `docker images --format '{{.ID}}\t{{.Size}}'` lines minus images used by
+/// a container (`used`: `sha256:<full id>` per line), counting each image once
+/// even when it has several tags. Returns (bytes, count).
+pub fn unused_images(list: &str, used: &str) -> (f64, u64) {
+    let used: Vec<&str> = used
+        .lines()
+        .map(|l| l.trim().trim_start_matches("sha256:"))
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let (mut bytes, mut count) = (0.0, 0u64);
+    for line in list.lines() {
+        let mut it = line.split('\t');
+        let (Some(id), Some(size)) = (it.next(), it.next()) else {
+            continue;
+        };
+        let id = id.trim();
+        if id.is_empty() || !seen.insert(id) || used.iter().any(|u| u.starts_with(id)) {
+            continue;
+        }
+        bytes += parse_size(size);
+        count += 1;
+    }
+    (bytes, count)
 }
 
 static BREW_FREE: LazyLock<Regex> =
@@ -322,5 +398,23 @@ mod tests {
     #[test]
     fn missing_dir_is_empty() {
         assert_eq!(dir_size("/definitely/not/here"), 0);
+    }
+
+    #[test]
+    fn old_images_exclude_used_and_duplicate_tags() {
+        let old =
+            "9f64a845786d\t1.3GB\ne6d99645dcd8\t818MB\n9f64a845786d\t1.3GB\nb9d08b0ef530\t484MB\n";
+        let used = "sha256:e6d99645dcd8aaaabbbbcccc\nsha256:e6d99645dcd8aaaabbbbcccc\n";
+        let (bytes, count) = unused_images(old, used);
+        assert_eq!(count, 2, "e6d9… is used; 9f64… listed twice");
+        assert!((bytes - 1.784e9).abs() < 1.0);
+        let e = Estimate {
+            bytes: Some(bytes),
+            count: Some(count),
+            upper_bound: true,
+            source: "t",
+        };
+        assert_eq!(e.label(), "최대 1.78GB · 2개");
+        assert_eq!(unused_images("", ""), (0.0, 0));
     }
 }
