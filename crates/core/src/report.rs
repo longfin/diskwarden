@@ -1,10 +1,10 @@
 //! Proposal rendering: Markdown for terminals, and the interactive page shown
 //! in the review window (`diskwarden ui`). The page talks to Rust only via
 //! `window.ipc.postMessage({cmd, id})`; Rust answers with `__ms.done(...)`.
-use crate::actions::{Match, Risk, display};
+use crate::actions::{Match, Risk, display, find};
 use crate::judge::{Severity, Verdict};
 use crate::util::gb;
-use crate::warden::{Proposal, Status, verdict_str};
+use crate::warden::{ActionDone, Proposal, Status, verdict_str};
 
 fn trend(p: &Proposal) -> String {
     match &p.disk.growth {
@@ -68,9 +68,10 @@ pub fn markdown(p: &Proposal, actions: &[Match]) -> String {
         "## 요약".into(),
         j.summary_ko.clone(),
     ];
-    if !actions.is_empty() {
+    let open: Vec<&Match> = actions.iter().filter(|m| !finished(p, m)).collect();
+    if !open.is_empty() {
         l.extend([String::new(), "## 바로 실행 (건별)".into()]);
-        l.extend(actions.iter().map(|m| {
+        l.extend(open.iter().map(|m| {
             let a = m.action;
             let tag = if a.interactive { ", 터미널" } else { "" };
             format!(
@@ -80,6 +81,17 @@ pub fn markdown(p: &Proposal, actions: &[Match]) -> String {
                 a.id,
                 display(a.run),
                 evidence(m)
+            )
+        }));
+    }
+    let done = done_list(p);
+    if !done.is_empty() {
+        l.extend([String::new(), "## 완료한 건별 정리".into()]);
+        l.extend(done.iter().map(|(title, d)| {
+            format!(
+                "- ✓ {title} · 확보 {} · {}",
+                gb(d.freed_bytes.max(0) as f64),
+                d.at
             )
         }));
     }
@@ -165,6 +177,10 @@ summary{display:grid;grid-template-columns:1fr 2fr auto auto;gap:10px;align-item
 ul{padding-left:18px;margin:6px 0} li{margin:5px 0}
 .risk.high b{color:var(--bad)} .risk.medium b{color:var(--warn)} .risk.low b{color:var(--dim)}
 code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:12px}
+.head{display:flex;justify-content:space-between;align-items:start;gap:12px}
+.act{transition:opacity .5s,transform .5s} .act.gone{opacity:0;transform:translateX(24px)}
+#acts:not(:has(.act)){display:none}
+[hidden]{display:none!important}
 .plan-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px}
 .toast{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none}
 .toast.show{opacity:.95}
@@ -189,9 +205,23 @@ $$('.act').forEach(card=>{
     if(cmd==='preview') { b.textContent='확인 중…'; send('preview',id,(ok,t)=>{ b.textContent=label; show(ok,t); }); }
     else if(cmd==='terminal') send('terminal',id,(ok,t)=>toast(t));
     else if(cmd==='copy') send('copy',id,(ok,t)=>toast(t));
-    else arm(b,label,()=>{ b.textContent='실행 중…'; send('run',id,(ok,t,freed)=>{ b.textContent=label; show(ok,t,freed); toast(ok?`완료 · ${freed} 확보`:'실패 — 출력 확인'); }); });
+    else arm(b,label,()=>{ b.textContent='실행 중…'; send('run',id,(ok,t,freed)=>{ b.textContent=label;
+      if(!ok){ show(ok,t,freed); toast('실패 — 출력 확인'); return; }
+      toast(`완료 · ${freed} 확보`); finish(card,freed); }); });
   }; });
 });
+// A finished item leaves the list and joins "완료".
+function finish(card,freed){
+  card.classList.add('gone');
+  setTimeout(()=>{
+    card.remove();
+    const li=document.createElement('li'); li.textContent='✓ '+card.dataset.title+' ';
+    const s=document.createElement('span'); s.className='dim'; s.textContent=`· 확보 ${freed} · 방금`; li.appendChild(s);
+    $('#done').appendChild(li); $('#done-block').hidden=false;
+    if(!$('.act')) $('#acts-empty').hidden=false;
+  },600);
+}
+const rescan=$('#rescan'); if(rescan) rescan.onclick=()=>{ rescan.textContent='스캔 중… (몇 분 걸려요)'; send('rescan','',(ok,t)=>{ rescan.textContent='다시 스캔'; toast(t); }); };
 const ack=$('#ack'), approve=$('#approve');
 if(ack&&approve){ approve.dataset.locked='1'; approve.disabled=true; ack.onchange=()=>{ approve.disabled=!ack.checked; approve.dataset.locked=ack.checked?'':'1'; }; }
 if(approve){ const label=approve.textContent; approve.onclick=()=>arm(approve,label,()=>{ approve.textContent='재검증 후 실행 중…'; send('approve','',(ok,t)=>{ approve.textContent=label; toast(t); }); }); }
@@ -199,14 +229,47 @@ const reject=$('#reject'); if(reject) reject.onclick=()=>send('reject','',(ok,t)
 // After approve/reject the window reloads this page from Rust with the new status.
 "#;
 
+/// An action already run successfully against this proposal: no longer offered.
+fn finished(p: &Proposal, m: &Match) -> bool {
+    p.last_run(m.action.id).is_some_and(ActionDone::ok)
+}
+
+/// Successful runs (latest per action, in run order) with their catalog titles.
+fn done_list(p: &Proposal) -> Vec<(&'static str, &ActionDone)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut v: Vec<_> = p
+        .actions_done
+        .iter()
+        .rev()
+        .filter(|d| d.ok() && seen.insert(d.id.as_str()))
+        .map(|d| (find(&d.id).map_or("(알 수 없는 액션)", |a| a.title), d))
+        .collect();
+    v.reverse();
+    v
+}
+
+/// "HH:MM" from an RFC 3339 timestamp, for compact display.
+fn hhmm(ts: &str) -> &str {
+    ts.get(11..16).unwrap_or(ts)
+}
+
 /// The review window's page.
 pub fn page(p: &Proposal, actions: &[Match]) -> String {
     let (j, d) = (&p.judgment, &p.digest);
     let max = d.sections.iter().map(|s| s.bytes).fold(1.0, f64::max);
     let acts: String = actions
         .iter()
+        .filter(|m| !finished(p, m))
         .map(|m| {
             let a = m.action;
+            let failed = match p.last_run(a.id) {
+                Some(r) => format!(
+                    r#"<span class="badge caution">지난 실행 실패 (exit {}) · {}</span>"#,
+                    r.exit.map_or("?".into(), |c| c.to_string()),
+                    hhmm(&r.at)
+                ),
+                None => String::new(),
+            };
             let preview = if a.preview.is_empty() {
                 String::new()
             } else {
@@ -218,7 +281,7 @@ pub fn page(p: &Proposal, actions: &[Match]) -> String {
                 r#"<button data-cmd="run" class="primary">실행</button>"#
             };
             format!(
-                r#"<div class="act" data-id="{id}"><div><span class="t">{title}</span><span class="badge {rk}">{rk}</span></div>
+                r#"<div class="act" data-id="{id}" data-title="{title}"><div><span class="t">{title}</span><span class="badge {rk}">{rk}</span>{failed}</div>
 <div class="btns">{preview}{run}</div>
 <div class="dim">{note}{note_sep}근거(Mole): {ev}<br><code>{cmd}</code></div><pre></pre></div>"#,
                 id = a.id,
@@ -231,11 +294,32 @@ pub fn page(p: &Proposal, actions: &[Match]) -> String {
             )
         })
         .collect();
-    let acts_block = if acts.is_empty() {
-        r#"<div class="card dim">이번 스캔에서 건별로 실행할 수 있는 항목이 없습니다.</div>"#
-            .to_string()
+    // Always rendered so the script can move finished cards / show the empty state.
+    let acts_block = format!(
+        r#"<div class="card" id="acts" style="padding:0">{acts}</div>
+<div class="card dim" id="acts-empty"{hide}>남은 건별 항목이 없습니다.</div>"#,
+        hide = if acts.is_empty() { "" } else { " hidden" },
+    );
+    let done = done_list(p);
+    let done_items: String = done
+        .iter()
+        .map(|(title, d)| {
+            format!(
+                "<li>✓ {} <span class=dim>· 확보 {} · {}</span></li>",
+                esc(title),
+                gb(d.freed_bytes.max(0) as f64),
+                hhmm(&d.at)
+            )
+        })
+        .collect();
+    let done_block = format!(
+        r#"<div id="done-block"{hide}><h2>완료</h2><div class="card"><ul id="done">{done_items}</ul></div></div>"#,
+        hide = if done.is_empty() { " hidden" } else { "" },
+    );
+    let stale = if p.actions_done.iter().any(ActionDone::ok) {
+        r#"<div class="dim" style="margin-bottom:8px">건별 정리를 실행해서 아래 수치는 실제와 다를 수 있어요. 최신 상태는 위의 <b>다시 스캔</b>으로.</div>"#
     } else {
-        format!(r#"<div class="card" style="padding:0">{acts}</div>"#)
+        ""
     };
     let sections: String = d
         .sections
@@ -303,13 +387,15 @@ pub fn page(p: &Proposal, actions: &[Match]) -> String {
     format!(
         r#"<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>diskwarden</title><style>{STYLE}</style></head><body><main>
-<h1>디스크 정리</h1><div class=dim>{id} · {created} · 트리거: {reason} · Mole {mv}</div>
+<div class=head><div><h1>디스크 정리</h1><div class=dim>{id} · {created} · 트리거: {reason} · Mole {mv}</div></div>
+<button id=rescan data-cmd=rescan title="mo clean --dry-run 을 다시 돌립니다 (삭제 안 함)">다시 스캔</button></div>
 <div class=kpis><div><span class=dim>Mole 전체 계획</span><b>{pot}</b><span class=dim>{items} items</span></div>
 <div><span class=dim>여유 공간</span><b id=free>{free}</b><span class=dim>{trend}</span></div>
 <div><span class=dim>판단</span><b class="v-{verdict}">{verdict}</b><span class=dim>{engine}</span></div></div>
 <div class=card>{summary}</div>
 <h2>바로 실행 (건별)</h2>{acts_block}
-<h2>Mole 전체 정리 (mo clean)</h2><div class=card>{sections}{plan_actions}</div>
+{done_block}
+<h2>Mole 전체 정리 (mo clean)</h2><div class=card>{stale}{sections}{plan_actions}</div>
 {risk_block}{sugg_block}
 </main><div class=toast></div><script>{SCRIPT}</script></body></html>"#,
         id = esc(&p.id),
@@ -344,5 +430,38 @@ mod tests {
     #[test]
     fn escapes_and_code_spans() {
         assert_eq!(inline("run `a<b>` now"), "run <code>a&lt;b&gt;</code> now");
+    }
+
+    #[test]
+    fn finished_actions_leave_the_list() {
+        use crate::actions::relevant;
+        use crate::util::{now, ts};
+        let mut p = crate::warden::tests::proposal("p", ts(now()));
+        let ms = relevant(&p.digest, |_| true);
+        let card = |html: &str, id: &str| html.contains(&format!(r#"data-id="{id}""#));
+        assert!(card(&page(&p, &ms), "npm-cache"));
+
+        let run = |id: &str, exit| ActionDone {
+            id: id.into(),
+            at: ts(now()),
+            exit,
+            freed_bytes: 4_460_000_000,
+        };
+        p.actions_done.push(run("npm-cache", Some(0)));
+        p.actions_done.push(run("docker-build-cache", Some(1)));
+        let html = page(&p, &ms);
+        assert!(!card(&html, "npm-cache"), "succeeded → removed");
+        assert!(
+            html.contains("✓ npm 캐시 비우기") && html.contains("4.46GB"),
+            "listed as done"
+        );
+        assert!(
+            card(&html, "docker-build-cache") && html.contains("지난 실행 실패"),
+            "failed → stays, flagged"
+        );
+        assert!(html.contains("실제와 다를 수 있어요"), "plan marked stale");
+
+        let md = markdown(&p, &ms);
+        assert!(md.contains("## 완료한 건별 정리") && !md.contains("run npm-cache"));
     }
 }

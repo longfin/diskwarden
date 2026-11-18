@@ -71,6 +71,30 @@ pub struct Proposal {
     pub mole_exit: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort_reason: Option<String>,
+    /// Per-item actions run against this proposal (CLI or review window).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions_done: Vec<ActionDone>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionDone {
+    pub id: String,
+    pub at: String,
+    pub exit: Option<i32>,
+    pub freed_bytes: i64,
+}
+
+impl ActionDone {
+    pub fn ok(&self) -> bool {
+        self.exit == Some(0)
+    }
+}
+
+impl Proposal {
+    /// The latest run of an action against this proposal, if any.
+    pub fn last_run(&self, action_id: &str) -> Option<&ActionDone> {
+        self.actions_done.iter().rev().find(|d| d.id == action_id)
+    }
 }
 
 pub enum TickOutcome {
@@ -128,6 +152,18 @@ impl Warden {
         std::fs::create_dir_all(&self.state)?;
         std::fs::write(self.tray_pid_path(), std::process::id().to_string())?;
         Ok(())
+    }
+
+    /// The last proposal the user was told about (tray notification, or the
+    /// review window that created it). Persisted so restarts don't re-notify.
+    pub fn announced(&self) -> Option<String> {
+        std::fs::read_to_string(self.state.join("announced"))
+            .ok()
+            .map(|s| s.trim().to_string())
+    }
+
+    pub fn mark_announced(&self, id: &str) {
+        let _ = write_atomic(&self.state.join("announced"), id);
     }
 
     pub fn tray_running(&self) -> bool {
@@ -337,6 +373,7 @@ impl Warden {
             freed_bytes: None,
             mole_exit: None,
             abort_reason: None,
+            actions_done: vec![],
         };
         // Only one open proposal: a fresh scan replaces older pending ones.
         for mut old in self
@@ -412,8 +449,15 @@ impl Warden {
     }
 
     /// Run one catalog action. `attached` = inherit the terminal (CLI);
-    /// otherwise output is captured (tray), which interactive actions refuse.
-    pub fn run_action(&self, a: &Action, attached: bool) -> Result<ActionRun> {
+    /// otherwise output is captured (review window), which interactive actions
+    /// refuse. With `proposal`, the run is recorded on it so the review window
+    /// stops offering a finished item.
+    pub fn run_action(
+        &self,
+        a: &Action,
+        attached: bool,
+        proposal: Option<&str>,
+    ) -> Result<ActionRun> {
         if a.interactive && !attached {
             bail!("{} needs a terminal: run `diskwarden run {}`", a.id, a.id);
         }
@@ -445,6 +489,17 @@ impl Warden {
             a.id,
             gb(freed as f64)
         ));
+        if let Some(pid) = proposal
+            && let Ok(mut p) = self.get(pid)
+        {
+            p.actions_done.push(ActionDone {
+                id: a.id.to_string(),
+                at: ts(now()),
+                exit,
+                freed_bytes: freed,
+            });
+            self.save(&p)?;
+        }
         Ok(ActionRun {
             exit,
             freed_bytes: freed,
@@ -478,7 +533,7 @@ pub fn verdict_str(v: Verdict) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mole::parse_dry_run;
 
@@ -494,7 +549,7 @@ mod tests {
         (dir, s)
     }
 
-    fn proposal(id: &str, created_at: String) -> Proposal {
+    pub(crate) fn proposal(id: &str, created_at: String) -> Proposal {
         let digest = parse_dry_run(include_str!("../tests/fixtures/dry_run_macos.txt")).unwrap();
         Proposal {
             id: id.into(),
@@ -513,6 +568,7 @@ mod tests {
             freed_bytes: None,
             mole_exit: None,
             abort_reason: None,
+            actions_done: vec![],
         }
     }
 

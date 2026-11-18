@@ -187,7 +187,9 @@ fn run_action(s: &Warden, id: &str, yes: bool) -> Result<()> {
     if !yes && !confirm("실행할까요? [y/N] ")? {
         bail!("cancelled");
     }
-    let r = s.run_action(a, true)?;
+    // Record against the open proposal so its review window drops the item.
+    let open = s.pending().map(|p| p.id);
+    let r = s.run_action(a, true, open.as_deref())?;
     println!("\n→ exit {:?} · 확보 {}", r.exit, gb(r.freed_bytes as f64));
     if r.exit != Some(0) {
         std::process::exit(1);

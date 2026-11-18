@@ -4,14 +4,17 @@
 //! competes with the tray for the main-thread event loop. The page can only
 //! ask for: preview/run of a catalog action relevant to this proposal, opening
 //! an interactive action in a terminal, approving or rejecting the proposal.
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use diskwarden_core::actions::{self, Match};
 use diskwarden_core::util::{gb, run_with_timeout};
-use diskwarden_core::{Status, Warden, disk, report};
+use diskwarden_core::{Status, TickOutcome, Warden, disk, report};
+
+/// The proposal the window shows; "다시 스캔" switches it to the new one.
+type Shown = Arc<Mutex<String>>;
 use serde_json::{Value, json};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
@@ -31,7 +34,7 @@ enum Ev {
 
 pub fn run(s: Warden, id: &str) -> Result<()> {
     let s = Arc::new(s);
-    let pid = s.get(id)?.id;
+    let pid: Shown = Arc::new(Mutex::new(s.get(id)?.id));
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
@@ -48,7 +51,7 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
         move |req: wry::http::Request<String>| handle(&s, &pid, req.body(), &proxy)
     };
     let builder = WebViewBuilder::new()
-        .with_html(render(&s, &pid)?)
+        .with_html(render(&s, &shown(&pid))?)
         .with_ipc_handler(ipc);
     #[cfg(target_os = "linux")]
     let webview = {
@@ -74,7 +77,7 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
                 reload,
             }) => {
                 if reload {
-                    if let Ok(html) = render(&s, &pid) {
+                    if let Ok(html) = render(&s, &shown(&pid)) {
                         let _ = webview.load_html(&html);
                     }
                     return;
@@ -92,6 +95,10 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
     });
 }
 
+fn shown(pid: &Shown) -> String {
+    pid.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
 fn render(s: &Warden, pid: &str) -> Result<String> {
     let p = s.get(pid)?;
     Ok(report::page(&p, &s.actions_for(&p)))
@@ -104,14 +111,19 @@ fn free_now() -> String {
 }
 
 /// Parse a page request and run it off the UI thread.
-fn handle(s: &Arc<Warden>, pid: &str, body: &str, proxy: &EventLoopProxy<Ev>) {
+fn handle(s: &Arc<Warden>, shown_pid: &Shown, body: &str, proxy: &EventLoopProxy<Ev>) {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return;
     };
     let req = v["req"].as_u64().unwrap_or(0);
     let cmd = v["cmd"].as_str().unwrap_or("").to_string();
     let id = v["id"].as_str().unwrap_or("").to_string();
-    let (s, pid, proxy) = (s.clone(), pid.to_string(), proxy.clone());
+    let (s, pid, shown_pid, proxy) = (
+        s.clone(),
+        shown(shown_pid),
+        shown_pid.clone(),
+        proxy.clone(),
+    );
     thread::spawn(move || {
         let reply = |ok: bool, text: String, freed: Option<String>| {
             let _ = proxy.send_event(Ev::Done {
@@ -141,7 +153,7 @@ fn handle(s: &Arc<Warden>, pid: &str, body: &str, proxy: &EventLoopProxy<Ev>) {
                             reply(o.status.success(), text, None);
                         }
                         "run" => {
-                            let r = s.run_action(a, false)?;
+                            let r = s.run_action(a, false, Some(&pid))?;
                             let text =
                                 tail(&format!("$ {}\n{}", actions::display(a.run), r.output));
                             reply(
@@ -181,6 +193,30 @@ fn handle(s: &Arc<Warden>, pid: &str, body: &str, proxy: &EventLoopProxy<Ev>) {
                     let mut p = s.get(&pid)?;
                     s.reject(&mut p)?;
                     reply(true, "거절했어요".into(), None);
+                    thread::sleep(Duration::from_millis(1200));
+                    let _ = proxy.send_event(Ev::Done {
+                        req: 0,
+                        ok: true,
+                        text: String::new(),
+                        freed: None,
+                        reload: true,
+                    });
+                }
+                "rescan" => {
+                    let text = match s.tick(true)? {
+                        TickOutcome::Proposed(p) | TickOutcome::AutoExecuted(p) => {
+                            // We're already showing it: the tray shouldn't notify again.
+                            s.mark_announced(&p.id);
+                            let text =
+                                format!("새 제안 · {} 정리 가능", gb(p.digest.potential_bytes));
+                            if let Ok(mut g) = shown_pid.lock() {
+                                *g = p.id;
+                            }
+                            text
+                        }
+                        TickOutcome::Quiet => "변화 없음".into(),
+                    };
+                    reply(true, text, None);
                     thread::sleep(Duration::from_millis(1200));
                     let _ = proxy.send_event(Ev::Done {
                         req: 0,

@@ -74,8 +74,9 @@ pub fn run(s: Warden) -> Result<()> {
     let busy = Arc::new(AtomicBool::new(false));
     let mut menu = Some(menu);
     let mut tray: Option<TrayIcon> = None;
-    // Don't re-announce the proposal that was already pending when we started.
-    let mut announced: Option<String> = s.pending().map(|p| p.id);
+    // Persisted, so a restart doesn't re-notify, but a proposal created while
+    // the tray was down still gets announced.
+    let mut announced: Option<String> = s.announced();
 
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::WaitUntil(Instant::now() + REFRESH);
@@ -130,6 +131,7 @@ pub fn run(s: Warden) -> Result<()> {
                 busy.store(false, Ordering::SeqCst);
                 if !id.is_empty() {
                     // The user asked for this scan: show the result right away.
+                    s.mark_announced(&id);
                     announced = Some(id.clone());
                     open_window(&id);
                 }
@@ -197,8 +199,13 @@ fn refresh(
                 "제안: {} 정리 가능 · {v}",
                 gb(p.digest.potential_bytes)
             ));
+            // The review window may have announced it (its own "다시 스캔").
+            if let Some(a) = s.announced() {
+                *announced = Some(a);
+            }
             if announced.as_deref() != Some(p.id.as_str()) {
                 *announced = Some(p.id.clone());
+                s.mark_announced(&p.id);
                 announce(
                     p.id.clone(),
                     gb(p.digest.potential_bytes),
