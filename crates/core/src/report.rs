@@ -229,7 +229,8 @@ $$('.act').forEach(card=>{
   const id=card.dataset.id, out=$('.out',card), pre=$('pre',card);
   const show=(ok,text,freed)=>{ pre.textContent=(text||'(출력 없음)')+(freed!=null?`\n\n→ ${ok?'완료':'실패'} · 확보 ${freed}`:''); out.classList.add('show'); sync(); };
   const pv=$('button[data-cmd=preview]',card);
-  const sync=()=>{ if(pv) pv.classList.toggle('on',out.classList.contains('show')); };
+  const sync=()=>{ if(!pv) return; const open=out.classList.contains('show');
+    pv.classList.toggle('on',open); pv.textContent=open?'접기':'미리보기'; };
   $$('button[data-cmd]',card).forEach(b=>{ const label=b.textContent; b.onclick=()=>{
     const cmd=b.dataset.cmd;
     // 미리보기 toggles: open output folds on a second press instead of re-running.
