@@ -183,8 +183,7 @@ h1{font-size:19px;margin:0 0 2px} h2{font-size:12px;margin:26px 0 8px;color:var(
 .act .t{font-weight:600} .act .btns{grid-row:1/3;grid-column:2;display:flex;gap:6px;align-items:start}
 .act .out{grid-column:1/3;margin-top:6px;display:none}
 .act .out.show{display:block}
-.out-bar{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px}
-button.fold{font-size:12px;padding:2px 9px}
+button[data-cmd=preview].on{border-color:var(--dim);background:var(--code)}
 .act pre{margin:0;max-height:220px;overflow:auto;background:var(--code);padding:8px;border-radius:6px;font-size:12px;white-space:pre-wrap}
 .badge{font-size:11px;padding:1px 6px;border-radius:9px;border:1px solid currentColor;margin-left:6px;font-weight:500}
 .est{font-size:12.5px;font-weight:600;margin-left:8px;color:var(--accent);font-variant-numeric:tabular-nums}
@@ -228,11 +227,14 @@ function arm(btn,label,go){ if(btn.classList.contains('armed')){ btn.classList.r
   btn.classList.add('armed'); btn.textContent='확인: 실행'; setTimeout(()=>{ if(btn.classList.contains('armed')){ btn.classList.remove('armed'); btn.textContent=label; } },3500); }
 $$('.act').forEach(card=>{
   const id=card.dataset.id, out=$('.out',card), pre=$('pre',card);
-  const show=(ok,text,freed)=>{ pre.textContent=(text||'(출력 없음)')+(freed!=null?`\n\n→ ${ok?'완료':'실패'} · 확보 ${freed}`:''); out.classList.add('show'); };
-  $('.fold',card).onclick=()=>out.classList.remove('show');
+  const show=(ok,text,freed)=>{ pre.textContent=(text||'(출력 없음)')+(freed!=null?`\n\n→ ${ok?'완료':'실패'} · 확보 ${freed}`:''); out.classList.add('show'); sync(); };
+  const pv=$('button[data-cmd=preview]',card);
+  const sync=()=>{ if(pv) pv.classList.toggle('on',out.classList.contains('show')); };
   $$('button[data-cmd]',card).forEach(b=>{ const label=b.textContent; b.onclick=()=>{
     const cmd=b.dataset.cmd;
-    if(cmd==='preview') { b.textContent='확인 중…'; send('preview',id,(ok,t)=>{ b.textContent=label; show(ok,t); }); }
+    // 미리보기 toggles: open output folds on a second press instead of re-running.
+    if(cmd==='preview') { if(out.classList.contains('show')){ out.classList.remove('show'); sync(); return; }
+      b.textContent='확인 중…'; send('preview',id,(ok,t)=>{ b.textContent=label; show(ok,t); sync(); }); }
     else if(cmd==='terminal') send('terminal',id,(ok,t)=>toast(t));
     else if(cmd==='copy') send('copy',id,(ok,t)=>toast(t));
     else arm(b,label,()=>{ b.textContent='실행 중…'; send('run',id,(ok,t,freed)=>{ b.textContent=label;
@@ -314,7 +316,7 @@ pub fn page(p: &Proposal, actions: &[Match]) -> String {
                 r#"<div class="act" data-id="{id}" data-title="{title}"><div><span class="t">{title}</span>{est}<span class="badge {rk}">{rk}</span>{failed}</div>
 <div class="btns">{preview}{run}</div>
 <div class="dim">{note}{note_sep}{basis}<br><code>{cmd}</code></div>
-<div class="out"><div class="out-bar"><span class="dim">출력</span><button type="button" class="fold">접기</button></div><pre></pre></div></div>"#,
+<div class="out"><pre></pre></div></div>"#,
                 id = a.id,
                 title = esc(a.title),
                 est = est_span(m),
