@@ -1,0 +1,251 @@
+use std::io::{BufRead, Write};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use diskwarden_core::actions::{self, Risk, display};
+use diskwarden_core::judge::Verdict;
+use diskwarden_core::util::gb;
+use diskwarden_core::{Status, TickOutcome, Warden, config, report, schedule};
+
+#[cfg(feature = "gui")]
+mod tray;
+#[cfg(feature = "gui")]
+mod ui;
+
+#[derive(Parser)]
+#[command(
+    name = "diskwarden",
+    version,
+    about = "Resident disk-hygiene agent on top of Mole"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// One measure → trigger → scan → judge → propose cycle (what the scheduler runs)
+    Tick {
+        /// Scan regardless of triggers (still never deletes)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Disk, scheduler and recent proposals
+    Status,
+    /// Print a proposal (default: latest)
+    Show {
+        #[arg(default_value = "latest")]
+        id: String,
+    },
+    /// List per-item actions for a proposal (default: latest)
+    Actions {
+        #[arg(default_value = "latest")]
+        id: String,
+    },
+    /// Run one per-item action: shows its preview, asks, then runs it
+    Run {
+        /// Action id (see `diskwarden actions`)
+        action: String,
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Re-verify the whole Mole plan and run `mo clean`
+    Approve {
+        #[arg(default_value = "latest")]
+        id: String,
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Discard a proposal
+    Reject {
+        #[arg(default_value = "latest")]
+        id: String,
+    },
+    /// Register `tick` (and the tray at login) with the OS scheduler
+    Install,
+    /// Remove the scheduler entries
+    Uninstall,
+    /// Menu-bar / system-tray app: clickable notifications that open the review window
+    #[cfg(feature = "gui")]
+    Tray,
+    /// Review window for a proposal: per-item run buttons and whole-plan approval
+    #[cfg(feature = "gui")]
+    Ui {
+        #[arg(default_value = "latest")]
+        id: String,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let s = Warden::from_env()?;
+    match cli.cmd {
+        Cmd::Tick { force } => match s.tick(force)? {
+            TickOutcome::Quiet => {}
+            TickOutcome::Proposed(p) => print!("{}", report::markdown(&p, &s.actions_for(&p))),
+            TickOutcome::AutoExecuted(p) => {
+                println!("auto-executed {} ({})", p.id, p.status.as_str())
+            }
+        },
+        Cmd::Status => status(&s),
+        Cmd::Show { id } => {
+            let p = s.get(&id)?;
+            print!("{}", report::markdown(&p, &s.actions_for(&p)));
+        }
+        Cmd::Actions { id } => {
+            let p = s.get(&id)?;
+            let ms = s.actions_for(&p);
+            if ms.is_empty() {
+                println!("no per-item actions for {}", p.id);
+            }
+            for m in ms {
+                let a = m.action;
+                println!(
+                    "{:<26} [{}{}] {}\n{:<26}   $ {}\n{:<26}   근거: {}",
+                    a.id,
+                    if a.risk == Risk::Safe {
+                        "safe"
+                    } else {
+                        "caution"
+                    },
+                    if a.interactive { ", terminal" } else { "" },
+                    a.title,
+                    "",
+                    display(a.run),
+                    "",
+                    report::evidence(&m)
+                );
+            }
+        }
+        Cmd::Run { action, yes } => run_action(&s, &action, yes)?,
+        Cmd::Approve { id, yes } => {
+            let mut p = s.get(&id)?;
+            if p.status != Status::Pending {
+                bail!("proposal {} is {}, not pending", p.id, p.status.as_str());
+            }
+            print!("{}", report::markdown(&p, &s.actions_for(&p)));
+            if p.judgment.verdict == Verdict::Hold {
+                println!("\n⚠ 판단 결과가 hold입니다. 위험 항목을 확인하세요.");
+            }
+            if !yes && !confirm("이 계획대로 mo clean 을 실행할까요? [y/N] ")? {
+                bail!("cancelled");
+            }
+            if !s.execute(&mut p, "user")? {
+                std::process::exit(1);
+            }
+            println!("done: freed {}", gb(p.freed_bytes.unwrap_or(0) as f64));
+        }
+        Cmd::Reject { id } => {
+            let mut p = s.get(&id)?;
+            s.reject(&mut p)?;
+        }
+        Cmd::Install => {
+            for at in schedule::install(&s.cfg, &s.state, cfg!(feature = "gui"))? {
+                println!("installed {at}");
+            }
+        }
+        Cmd::Uninstall => {
+            schedule::uninstall()?;
+            println!("uninstalled");
+        }
+        #[cfg(feature = "gui")]
+        Cmd::Tray => tray::run(s)?,
+        #[cfg(feature = "gui")]
+        Cmd::Ui { id } => ui::run(s, &id)?,
+    }
+    Ok(())
+}
+
+fn run_action(s: &Warden, id: &str, yes: bool) -> Result<()> {
+    let a = actions::find(id)
+        .with_context(|| format!("unknown action: {id} (see `diskwarden actions`)"))?;
+    if !actions::tool_available(a.tool) {
+        bail!("{} is not installed", a.tool);
+    }
+    println!(
+        "▶ {} [{}]",
+        a.title,
+        if a.risk == Risk::Safe {
+            "safe"
+        } else {
+            "caution"
+        }
+    );
+    if !a.note.is_empty() {
+        println!("  {}", a.note);
+    }
+    if !a.preview.is_empty() {
+        println!("\n$ {}", display(a.preview));
+        if let Some(mut c) = actions::command(a.preview) {
+            let _ = c.status();
+        }
+    }
+    println!("\n$ {}", display(a.run));
+    if !yes && !confirm("실행할까요? [y/N] ")? {
+        bail!("cancelled");
+    }
+    let r = s.run_action(a, true)?;
+    println!("\n→ exit {:?} · 확보 {}", r.exit, gb(r.freed_bytes as f64));
+    if r.exit != Some(0) {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn confirm(prompt: &str) -> Result<bool> {
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim().eq_ignore_ascii_case("y"))
+}
+
+fn status(s: &Warden) {
+    let root = diskwarden_core::disk::root();
+    match diskwarden_core::disk::usage(&root) {
+        Ok((free, total)) => println!("free {} / {} ({root})", gb(free as f64), gb(total as f64)),
+        Err(e) => println!("free: unknown ({e})"),
+    }
+    match s.trend() {
+        Some(g) => println!(
+            "trend: {}GB/day{}",
+            g.consumed_per_day_gb,
+            g.days_to_full
+                .map(|d| format!(", full in ~{d} days"))
+                .unwrap_or_default()
+        ),
+        None => println!("trend: n/a (need >1h of samples)"),
+    }
+    println!(
+        "scheduler: {} · tray: {} · state: {} · config: {}",
+        if schedule::installed() {
+            "installed"
+        } else {
+            "not installed"
+        },
+        if s.tray_running() {
+            "running"
+        } else {
+            "not running"
+        },
+        s.state.display(),
+        config::config_path().display()
+    );
+    for p in s.all().iter().take(10) {
+        let freed = p
+            .freed_bytes
+            .map(|b| format!(" freed={}", gb(b as f64)))
+            .unwrap_or_default();
+        println!(
+            "  {}  {:8} plan={}  verdict={}({}){freed}",
+            p.id,
+            p.status.as_str(),
+            gb(p.digest.potential_bytes),
+            diskwarden_core::warden::verdict_str(p.judgment.verdict),
+            p.judgment.engine
+        );
+    }
+}

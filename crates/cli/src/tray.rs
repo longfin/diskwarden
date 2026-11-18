@@ -1,0 +1,286 @@
+//! Menu-bar / system-tray front end.
+//!
+//! - Never schedules scans itself (the OS scheduler runs `tick`), so quitting
+//!   the tray never stops protection.
+//! - Owns notifications while running: when a new pending proposal appears it
+//!   posts a clickable notification; clicking opens the review window
+//!   (`diskwarden ui <id>`, a separate process).
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use diskwarden_core::util::gb;
+use diskwarden_core::{TickOutcome, Warden, disk};
+use tao::event::{Event, StartCause};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+enum UserEvent {
+    Menu(MenuEvent),
+    ScanFinished(String),
+}
+
+struct Items {
+    status: MenuItem,
+    proposal: MenuItem,
+    open: MenuItem,
+    scan: MenuItem,
+    quit: MenuItem,
+}
+
+/// While nothing is pending we only need to notice new proposals from `tick`.
+const REFRESH: Duration = Duration::from_secs(30);
+
+pub fn run(s: Warden) -> Result<()> {
+    s.register_tray()?;
+    let s = Arc::new(s);
+    #[allow(unused_mut)]
+    let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+        event_loop.set_activation_policy(ActivationPolicy::Accessory); // menu bar only, no Dock icon
+    }
+    let proxy = event_loop.create_proxy();
+    {
+        let proxy = proxy.clone();
+        MenuEvent::set_event_handler(Some(move |e| {
+            let _ = proxy.send_event(UserEvent::Menu(e));
+        }));
+    }
+
+    let items = Items {
+        status: MenuItem::new("…", false, None),
+        proposal: MenuItem::new("…", false, None),
+        open: MenuItem::new("검토 창 열기", true, None),
+        scan: MenuItem::new("지금 스캔 (삭제 안 함)", true, None),
+        quit: MenuItem::new("종료", true, None),
+    };
+    let menu = Menu::new();
+    menu.append_items(&[
+        &items.status,
+        &items.proposal,
+        &PredefinedMenuItem::separator(),
+        &items.open,
+        &items.scan,
+        &PredefinedMenuItem::separator(),
+        &items.quit,
+    ])?;
+
+    let busy = Arc::new(AtomicBool::new(false));
+    let mut menu = Some(menu);
+    let mut tray: Option<TrayIcon> = None;
+    // Don't re-announce the proposal that was already pending when we started.
+    let mut announced: Option<String> = s.pending().map(|p| p.id);
+
+    event_loop.run(move |event, _, flow| {
+        *flow = ControlFlow::WaitUntil(Instant::now() + REFRESH);
+        match event {
+            Event::NewEvents(StartCause::Init) => {
+                // macOS requires the tray to be created once the loop is running.
+                let builder = TrayIconBuilder::new()
+                    .with_menu(Box::new(menu.take().expect("menu")))
+                    .with_tooltip("diskwarden");
+                // macOS tints a black template icon to match the menu bar;
+                // elsewhere draw it in a fixed color that reads on light and dark taskbars.
+                #[cfg(target_os = "macos")]
+                let builder = builder.with_icon_templated(icon([0, 0, 0]));
+                #[cfg(not(target_os = "macos"))]
+                let builder = builder.with_icon(icon([20, 184, 166]));
+                tray = builder.build().map_err(|e| eprintln!("tray: {e}")).ok();
+                refresh(
+                    &s,
+                    &items,
+                    tray.as_ref(),
+                    busy.load(Ordering::SeqCst),
+                    &mut announced,
+                );
+            }
+            Event::NewEvents(StartCause::ResumeTimeReached { .. }) => refresh(
+                &s,
+                &items,
+                tray.as_ref(),
+                busy.load(Ordering::SeqCst),
+                &mut announced,
+            ),
+            Event::UserEvent(UserEvent::Menu(e)) => {
+                if e.id == *items.quit.id() {
+                    *flow = ControlFlow::Exit;
+                    return;
+                } else if e.id == *items.open.id() {
+                    if let Some(p) = s.pending().or_else(|| s.all().into_iter().next()) {
+                        open_window(&p.id);
+                    }
+                } else if e.id == *items.scan.id() && !busy.swap(true, Ordering::SeqCst) {
+                    scan(&proxy);
+                }
+                refresh(
+                    &s,
+                    &items,
+                    tray.as_ref(),
+                    busy.load(Ordering::SeqCst),
+                    &mut announced,
+                );
+            }
+            Event::UserEvent(UserEvent::ScanFinished(id)) => {
+                busy.store(false, Ordering::SeqCst);
+                if !id.is_empty() {
+                    // The user asked for this scan: show the result right away.
+                    announced = Some(id.clone());
+                    open_window(&id);
+                }
+                refresh(&s, &items, tray.as_ref(), false, &mut announced);
+            }
+            _ => {}
+        }
+    })
+}
+
+fn scan(proxy: &EventLoopProxy<UserEvent>) {
+    let proxy = proxy.clone();
+    thread::spawn(move || {
+        let id = match Warden::from_env().and_then(|s| s.tick(true)) {
+            Ok(TickOutcome::Proposed(p)) | Ok(TickOutcome::AutoExecuted(p)) => p.id,
+            Ok(TickOutcome::Quiet) => String::new(),
+            Err(e) => {
+                eprintln!("scan failed: {e:#}");
+                diskwarden_core::notify::notify("diskwarden", &format!("스캔 실패: {e}"));
+                String::new()
+            }
+        };
+        let _ = proxy.send_event(UserEvent::ScanFinished(id));
+    });
+}
+
+/// Open the review window in its own process.
+fn open_window(id: &str) {
+    match std::env::current_exe() {
+        Ok(exe) => {
+            if let Err(e) = Command::new(exe).args(["ui", id]).spawn() {
+                eprintln!("open window: {e}");
+            }
+        }
+        Err(e) => eprintln!("open window: {e}"),
+    }
+}
+
+fn refresh(
+    s: &Warden,
+    items: &Items,
+    tray: Option<&TrayIcon>,
+    busy: bool,
+    announced: &mut Option<String>,
+) {
+    let free = disk::usage(&disk::root()).map(|(f, _)| f).unwrap_or(0);
+    let trend = s
+        .trend()
+        .map(|g| match g.days_to_full {
+            Some(d) => format!(" · ~{d}일 후 가득 참"),
+            None => format!(" · {}GB/day", g.consumed_per_day_gb),
+        })
+        .unwrap_or_default();
+    items
+        .status
+        .set_text(format!("여유 {}{trend}", gb(free as f64)));
+
+    let pending = s.pending();
+    let latest = pending.clone().or_else(|| s.all().into_iter().next());
+    items.open.set_enabled(latest.is_some());
+    match &pending {
+        Some(p) => {
+            let v = diskwarden_core::warden::verdict_str(p.judgment.verdict);
+            items.proposal.set_text(format!(
+                "제안: {} 정리 가능 · {v}",
+                gb(p.digest.potential_bytes)
+            ));
+            if announced.as_deref() != Some(p.id.as_str()) {
+                *announced = Some(p.id.clone());
+                announce(
+                    p.id.clone(),
+                    gb(p.digest.potential_bytes),
+                    v.to_string(),
+                    s.cfg.notify,
+                );
+            }
+        }
+        None => items.proposal.set_text("열린 제안 없음"),
+    }
+    if let Some(t) = tray {
+        // A dot marks an open proposal next to the free-space figure.
+        let mark = if pending.is_some() { "● " } else { "" };
+        t.set_title(Some(format!("{mark}{:.0}G", free as f64 / 1e9)));
+    }
+    items.scan.set_text(if busy {
+        "스캔 중…"
+    } else {
+        "지금 스캔 (삭제 안 함)"
+    });
+    items.scan.set_enabled(!busy);
+}
+
+/// Post a notification for a new proposal; clicking it opens the review window.
+fn announce(id: String, size: String, verdict: String, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    thread::spawn(move || {
+        let title = format!("{size} 정리할 수 있어요");
+        let body = format!("판단: {verdict} · 눌러서 검토하고 바로 실행");
+        if clickable_notification(&title, &body) {
+            open_window(&id);
+        }
+    });
+}
+
+/// Returns true if the user clicked the notification (or its button).
+#[cfg(target_os = "macos")]
+fn clickable_notification(title: &str, body: &str) -> bool {
+    use mac_notification_sys::{
+        MainButton, Notification, NotificationResponse, get_bundle_identifier_or_default,
+        set_application,
+    };
+    use std::sync::Once;
+    static INIT: Once = Once::new();
+    // No app bundle yet: borrow Terminal's identity so macOS accepts the notification.
+    INIT.call_once(|| {
+        let _ = set_application(&get_bundle_identifier_or_default("Terminal"));
+    });
+    let mut n = Notification::new();
+    n.main_button(MainButton::SingleAction("열기"))
+        .wait_for_click(true);
+    match mac_notification_sys::send_notification(title, Some("diskwarden"), body, Some(&n)) {
+        Ok(NotificationResponse::Click) | Ok(NotificationResponse::ActionButton(_)) => true,
+        Ok(_) => false,
+        Err(e) => {
+            eprintln!("notification: {e}");
+            diskwarden_core::notify::notify(title, body);
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clickable_notification(title: &str, body: &str) -> bool {
+    // TODO: click actions via notify-rust (Linux) / WinRT toast activation (Windows).
+    diskwarden_core::notify::notify(title, body);
+    false
+}
+
+/// 22×22 icon: a ring with a dot. On macOS only the alpha matters (template).
+fn icon([r, g, b]: [u8; 3]) -> Icon {
+    const N: u32 = 22;
+    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
+    let c = (N as f32 - 1.0) / 2.0;
+    for y in 0..N {
+        for x in 0..N {
+            let d = ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt();
+            let on = (7.0..=9.5).contains(&d) || d <= 3.0;
+            rgba.extend_from_slice(&[r, g, b, if on { 255 } else { 0 }]);
+        }
+    }
+    Icon::from_rgba(rgba, N, N).expect("valid icon")
+}

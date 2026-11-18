@@ -1,0 +1,23 @@
+[package]
+name = "diskwarden"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Resident disk-hygiene agent on top of Mole"
+
+[dependencies]
+anyhow = "1.0.104"
+clap = { version = "4.6.8", features = ["derive"] }
+diskwarden-core = { path = "../core" }
+serde_json = "1.0.154"
+tao = { version = "0.37.2", optional = true }
+tray-icon = { version = "0.26.1", optional = true }
+wry = { version = "0.57.2", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mac-notification-sys = { version = "0.6.15", optional = true }
+
+[features]
+default = ["gui"]
+# Menu-bar/tray app + review window (system webview) + clickable notifications.
+gui = ["dep:tray-icon", "dep:tao", "dep:wry", "dep:mac-notification-sys"]

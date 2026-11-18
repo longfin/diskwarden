@@ -1,0 +1,28 @@
+Clean Your Mac
+
+Dry Run Mode, Preview only, no deletions
+
+◎ System caches need sudo, run sudo -v && mo clean --dry-run for full preview
+
+➤ User essentials
+  ○ User app cache · 28 items, 5.68GB dry
+  ○ User app logs · 64 items, 910.7MB dry
+  ○ Trash · would empty, 100 items
+
+➤ Developer tools
+  ○ npm cache · would clean
+  ○ npm cache directory · 3 items, 4.46GB dry
+  ○ Xcode DerivedData · 4 projects, 236.0MB dry
+  ⊙ Docker unused data · review with docker system df -v
+
+➤ Large files
+  ⊙ Docker storage · Images 24.19GB (6.844GB (28%) reclaimable)
+  ⊙ Hugging Face cache · 3.92GB · ~/.cache/huggingface
+
+➤ Cloud & Office
+  ✓ Nothing to clean
+
+======================================================================
+Dry run complete - no changes made
+Potential space: 11.29GB · 99 items
+======================================================================

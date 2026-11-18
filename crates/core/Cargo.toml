@@ -1,0 +1,23 @@
+[package]
+name = "diskwarden-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core of diskwarden: measure, trigger, Mole adapter, judge, proposals"
+
+[dependencies]
+anyhow = "1.0.104"
+chrono = { version = "0.4.45", features = ["serde"] }
+dirs = "7.0.0"
+libc = "0.2.191"
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.1"
+which = "8.0.6"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

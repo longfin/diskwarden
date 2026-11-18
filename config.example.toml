@@ -1,0 +1,16 @@
+# Copy to ~/.config/diskwarden/config.toml
+min_free_gb = 30.0          # scan when free space drops below this
+critical_free_gb = 15.0     # auto_execute only below this
+days_to_full_trigger = 7.0  # scan when projected full within N days
+daily_scan = true
+scan_cooldown_hours = 6.0
+proposal_ttl_hours = 24.0
+max_plan_growth = 1.25      # abort if the re-scan plan grew beyond this ratio
+auto_execute = false        # keep false unless you trust the guards
+interval_seconds = 900      # launchd StartInterval (re-run `install` after changing)
+notify = true
+
+[llm]
+enabled = true
+model = "haiku"             # passed to `claude -p --model`
+timeout_seconds = 120

@@ -1,0 +1,546 @@
+//! Orchestration: state directory, proposals, tick, execute.
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::actions::{self, Action};
+use crate::config::{self, Config};
+use crate::disk::{self, Growth, Sample};
+use crate::judge::{self, DiskInfo, Judgment, Verdict};
+use crate::mole::{self, Digest, Mole};
+use crate::notify::notify;
+use crate::report;
+use crate::util::{
+    gb, hours_since, load_json, now, parse_ts, run_with_timeout, save_json, ts, write_atomic,
+};
+
+/// Result of a per-item action.
+pub struct ActionRun {
+    pub exit: Option<i32>,
+    pub freed_bytes: i64,
+    /// Captured output (empty when attached to a terminal).
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Pending,
+    Done,
+    Failed,
+    Aborted,
+    Rejected,
+    Expired,
+    /// Replaced by a newer scan before anyone acted on it.
+    Superseded,
+}
+
+impl Status {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Status::Pending => "pending",
+            Status::Done => "done",
+            Status::Failed => "failed",
+            Status::Aborted => "aborted",
+            Status::Rejected => "rejected",
+            Status::Expired => "expired",
+            Status::Superseded => "superseded",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Proposal {
+    pub id: String,
+    pub created_at: String,
+    pub reason: String,
+    pub disk: DiskInfo,
+    pub digest: Digest,
+    pub judgment: Judgment,
+    pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freed_bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mole_exit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abort_reason: Option<String>,
+}
+
+pub enum TickOutcome {
+    Quiet,
+    Proposed(Proposal),
+    AutoExecuted(Proposal),
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct State {
+    last_scan: Option<String>,
+}
+
+pub struct Warden {
+    pub cfg: Config,
+    pub state: PathBuf,
+}
+
+impl Warden {
+    pub fn from_env() -> Result<Self> {
+        Ok(Self {
+            cfg: config::load(&config::config_path())?,
+            state: config::state_dir(),
+        })
+    }
+
+    pub fn new(cfg: Config, state: PathBuf) -> Self {
+        Self { cfg, state }
+    }
+
+    pub fn proposals_dir(&self) -> PathBuf {
+        self.state.join("proposals")
+    }
+
+    fn path(&self, id: &str, ext: &str) -> PathBuf {
+        self.proposals_dir().join(format!("{id}.{ext}"))
+    }
+
+    pub fn report_md(&self, id: &str) -> PathBuf {
+        self.path(id, "md")
+    }
+
+    /// Per-item actions relevant to this proposal (tool installed + Mole mentions it).
+    pub fn actions_for(&self, p: &Proposal) -> Vec<actions::Match> {
+        actions::relevant(&p.digest, actions::tool_available)
+    }
+
+    // ------------------------------------------------------------ tray presence
+    fn tray_pid_path(&self) -> PathBuf {
+        self.state.join("tray.pid")
+    }
+
+    /// Called by the tray on startup; the tray then owns (clickable) notifications.
+    pub fn register_tray(&self) -> Result<()> {
+        std::fs::create_dir_all(&self.state)?;
+        std::fs::write(self.tray_pid_path(), std::process::id().to_string())?;
+        Ok(())
+    }
+
+    pub fn tray_running(&self) -> bool {
+        let Some(pid) = std::fs::read_to_string(self.tray_pid_path())
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+        else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            // SAFETY: signal 0 only checks that the process exists.
+            unsafe { libc::kill(pid, 0) == 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
+    pub fn log(&self, msg: &str) {
+        let line = format!("{} {msg}", ts(now()));
+        eprintln!("{line}");
+        let _ = std::fs::create_dir_all(&self.state);
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.state.join("warden.log"))
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+
+    // ------------------------------------------------------------ measure
+    pub fn measure(&self) -> Result<Sample> {
+        let (free, total) = disk::usage(&disk::root())?;
+        let s = Sample {
+            ts: ts(now()),
+            free,
+            total,
+        };
+        std::fs::create_dir_all(&self.state)?;
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.state.join("history.jsonl"))?;
+        writeln!(f, "{}", serde_json::to_string(&s)?)?;
+        Ok(s)
+    }
+
+    pub fn trend(&self) -> Option<Growth> {
+        let text = std::fs::read_to_string(self.state.join("history.jsonl")).ok()?;
+        let cutoff = now().fixed_offset() - chrono::Duration::hours(24);
+        let lines: Vec<&str> = text.lines().collect();
+        let pts: Vec<_> = lines[lines.len().saturating_sub(5000)..]
+            .iter()
+            .filter_map(|l| serde_json::from_str::<Sample>(l).ok())
+            .filter_map(|s| parse_ts(&s.ts).map(|t| (t, s.free)))
+            .filter(|(t, _)| *t >= cutoff)
+            .collect();
+        disk::growth(&pts)
+    }
+
+    fn hours_since_last_scan(&self) -> Option<f64> {
+        load_json::<State>(&self.state.join("state.json"))?
+            .last_scan
+            .as_deref()
+            .and_then(hours_since)
+    }
+
+    // ------------------------------------------------------------ proposals
+    pub fn all(&self) -> Vec<Proposal> {
+        let Ok(rd) = std::fs::read_dir(self.proposals_dir()) else {
+            return vec![];
+        };
+        let mut v: Vec<Proposal> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .filter_map(|p| load_json(&p))
+            .collect();
+        v.sort_by(|a, b| b.id.cmp(&a.id));
+        v
+    }
+
+    /// The open proposal, expiring stale ones on the way.
+    pub fn pending(&self) -> Option<Proposal> {
+        for mut p in self
+            .all()
+            .into_iter()
+            .filter(|p| p.status == Status::Pending)
+        {
+            if hours_since(&p.created_at).unwrap_or(f64::INFINITY) <= self.cfg.proposal_ttl_hours {
+                return Some(p);
+            }
+            p.status = Status::Expired;
+            let _ = self.save(&p);
+        }
+        None
+    }
+
+    pub fn get(&self, id: &str) -> Result<Proposal> {
+        if id == "latest" {
+            return self
+                .pending()
+                .or_else(|| self.all().into_iter().next())
+                .context("no proposals yet");
+        }
+        load_json(&self.path(id, "json")).with_context(|| format!("no such proposal: {id}"))
+    }
+
+    pub fn save(&self, p: &Proposal) -> Result<()> {
+        save_json(&self.path(&p.id, "json"), p)?;
+        write_atomic(
+            &self.report_md(&p.id),
+            &report::markdown(p, &self.actions_for(p)),
+        )
+    }
+
+    // ------------------------------------------------------------ tick
+    pub fn tick(&self, force: bool) -> Result<TickOutcome> {
+        let sample = self.measure()?;
+        let trend = self.trend();
+        let pending = self.pending().is_some();
+        let Some(reason) = disk::should_scan(
+            &self.cfg,
+            sample.free,
+            pending,
+            force,
+            self.hours_since_last_scan(),
+            trend.as_ref(),
+        ) else {
+            return Ok(TickOutcome::Quiet);
+        };
+        let p = match self.create_proposal(&reason, &sample, trend) {
+            Ok(p) => p,
+            Err(e) => {
+                self.log(&format!("scan failed: {e:#}"));
+                self.notify("diskwarden", &format!("스캔 실패: {e}"));
+                return Err(e);
+            }
+        };
+        let j = &p.judgment;
+        if self.cfg.auto_execute
+            && j.verdict == Verdict::Approve
+            && !j.has_high_risk()
+            && (sample.free as f64) < self.cfg.critical_free_gb * 1e9
+        {
+            let mut p = p;
+            self.execute(&mut p, "auto")?;
+            return Ok(TickOutcome::AutoExecuted(p));
+        }
+        // A running tray picks the proposal up and posts a clickable notification
+        // that opens the review window; otherwise fall back to a plain one.
+        if !self.tray_running() {
+            self.notify(
+                &format!(
+                    "diskwarden: {} 정리 가능 ({})",
+                    gb(p.digest.potential_bytes),
+                    verdict_str(j.verdict)
+                ),
+                "`diskwarden ui` 로 검토하세요",
+            );
+        }
+        Ok(TickOutcome::Proposed(p))
+    }
+
+    pub fn create_proposal(
+        &self,
+        reason: &str,
+        sample: &Sample,
+        growth: Option<Growth>,
+    ) -> Result<Proposal> {
+        self.log(&format!("scan start ({reason})"));
+        let digest = Mole::locate()?.scan()?;
+        save_json(
+            &self.state.join("state.json"),
+            &State {
+                last_scan: Some(ts(now())),
+            },
+        )?;
+        let disk = DiskInfo {
+            free: sample.free,
+            total: sample.total,
+            growth,
+        };
+        let llm = judge::llm(&digest, &disk, &self.cfg, &self.state)
+            .inspect_err(|e| self.log(&format!("llm judge unavailable, using rules: {e}")))
+            .ok();
+        let mut judgment = judge::apply_guards(llm, judge::rules(&digest));
+        judge::ground_sizes(&mut judgment, &digest);
+        let t = now();
+        let p = Proposal {
+            id: format!(
+                "{}-{:04x}",
+                t.format("%Y%m%d-%H%M%S"),
+                (t.timestamp_subsec_nanos() ^ std::process::id()) & 0xffff
+            ),
+            created_at: ts(t),
+            reason: reason.into(),
+            disk,
+            digest,
+            judgment,
+            status: Status::Pending,
+            executed_at: None,
+            executed_by: None,
+            freed_bytes: None,
+            mole_exit: None,
+            abort_reason: None,
+        };
+        // Only one open proposal: a fresh scan replaces older pending ones.
+        for mut old in self
+            .all()
+            .into_iter()
+            .filter(|o| o.status == Status::Pending)
+        {
+            old.status = Status::Superseded;
+            self.save(&old)?;
+        }
+        self.save(&p)?;
+        self.log(&format!(
+            "proposal {}: {} verdict={} engine={}",
+            p.id,
+            gb(p.digest.potential_bytes),
+            verdict_str(p.judgment.verdict),
+            p.judgment.engine
+        ));
+        Ok(p)
+    }
+
+    // ------------------------------------------------------------ execute
+    /// Re-scan, refuse if the plan grew, then run `mo clean`.
+    pub fn execute(&self, p: &mut Proposal, actor: &str) -> Result<bool> {
+        if p.status != Status::Pending {
+            bail!("proposal {} is {}, not pending", p.id, p.status.as_str());
+        }
+        self.log(&format!(
+            "execute {} by {actor}: re-scanning to verify plan",
+            p.id
+        ));
+        let mole = Mole::locate()?;
+        let fresh = mole.scan()?;
+        let limit = p.digest.potential_bytes * self.cfg.max_plan_growth + 500e6;
+        if fresh.potential_bytes > limit {
+            self.log(&format!(
+                "abort: plan grew {} -> {}",
+                gb(p.digest.potential_bytes),
+                gb(fresh.potential_bytes)
+            ));
+            p.status = Status::Aborted;
+            p.abort_reason = Some("plan grew since proposal; re-review needed".into());
+            self.save(p)?;
+            self.notify(
+                "diskwarden",
+                "정리 계획이 커져서 실행을 중단했어요. 새 제안을 확인하세요.",
+            );
+            return Ok(false);
+        }
+        let root = disk::root();
+        let before = disk::usage(&root)?.0 as i64;
+        let out = mole.clean()?;
+        let after = disk::usage(&root)?.0 as i64;
+        write_atomic(&self.path(&p.id, "exec.log"), &mole::combined(&out))?;
+        let ok = out.status.success();
+        p.status = if ok { Status::Done } else { Status::Failed };
+        p.executed_at = Some(ts(now()));
+        p.executed_by = Some(actor.into());
+        p.freed_bytes = Some(after - before);
+        p.mole_exit = out.status.code();
+        self.save(p)?;
+        self.log(&format!(
+            "executed {}: exit={:?} freed={}",
+            p.id,
+            out.status.code(),
+            gb((after - before) as f64)
+        ));
+        self.notify(
+            "diskwarden",
+            &format!("정리 완료: {} 확보", gb((after - before) as f64)),
+        );
+        Ok(ok)
+    }
+
+    /// Run one catalog action. `attached` = inherit the terminal (CLI);
+    /// otherwise output is captured (tray), which interactive actions refuse.
+    pub fn run_action(&self, a: &Action, attached: bool) -> Result<ActionRun> {
+        if a.interactive && !attached {
+            bail!("{} needs a terminal: run `diskwarden run {}`", a.id, a.id);
+        }
+        let mut cmd =
+            actions::command(a.run).with_context(|| format!("{} not found on PATH", a.tool))?;
+        self.log(&format!(
+            "action {} start: {}",
+            a.id,
+            actions::display(a.run)
+        ));
+        let root = disk::root();
+        let before = disk::usage(&root)?.0 as i64;
+        let (exit, output) = if attached {
+            (cmd.status()?.code(), String::new())
+        } else {
+            let o = run_with_timeout(cmd, std::time::Duration::from_secs(1800))?;
+            (o.status.code(), mole::combined(&o))
+        };
+        let freed = disk::usage(&root)?.0 as i64 - before;
+        let record =
+            serde_json::json!({"ts": ts(now()), "id": a.id, "exit": exit, "freed_bytes": freed});
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.state.join("actions.jsonl"))?;
+        writeln!(f, "{record}")?;
+        self.log(&format!(
+            "action {} done: exit={exit:?} freed={}",
+            a.id,
+            gb(freed as f64)
+        ));
+        Ok(ActionRun {
+            exit,
+            freed_bytes: freed,
+            output,
+        })
+    }
+
+    pub fn reject(&self, p: &mut Proposal) -> Result<()> {
+        p.status = Status::Rejected;
+        self.save(p)?;
+        self.log(&format!("rejected {}", p.id));
+        Ok(())
+    }
+
+    pub fn notify(&self, title: &str, body: &str) {
+        if self.cfg.notify {
+            notify(title, body);
+        }
+    }
+
+    pub fn state_path(&self) -> &Path {
+        &self.state
+    }
+}
+
+pub fn verdict_str(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Approve => "approve",
+        Verdict::Hold => "hold",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mole::parse_dry_run;
+
+    fn warden() -> (tempfile::TempDir, Warden) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Warden::new(
+            Config {
+                notify: false,
+                ..Config::default()
+            },
+            dir.path().to_path_buf(),
+        );
+        (dir, s)
+    }
+
+    fn proposal(id: &str, created_at: String) -> Proposal {
+        let digest = parse_dry_run(include_str!("../tests/fixtures/dry_run_macos.txt")).unwrap();
+        Proposal {
+            id: id.into(),
+            created_at,
+            reason: "test".into(),
+            disk: DiskInfo {
+                free: 1,
+                total: 2,
+                growth: None,
+            },
+            judgment: judge::rules(&digest),
+            digest,
+            status: Status::Pending,
+            executed_at: None,
+            executed_by: None,
+            freed_bytes: None,
+            mole_exit: None,
+            abort_reason: None,
+        }
+    }
+
+    #[test]
+    fn save_roundtrip_writes_reports() {
+        let (_d, s) = warden();
+        s.save(&proposal("20260101-000000-abcd", ts(now())))
+            .unwrap();
+        let p = s.get("latest").unwrap();
+        assert_eq!(p.id, "20260101-000000-abcd");
+        assert!(s.report_md(&p.id).is_file());
+        assert!(!s.tray_running());
+    }
+
+    #[test]
+    fn stale_pending_expires() {
+        let (_d, s) = warden();
+        s.save(&proposal("old", ts(now() - chrono::Duration::hours(48))))
+            .unwrap();
+        assert!(s.pending().is_none());
+        assert_eq!(s.get("old").unwrap().status, Status::Expired);
+    }
+
+    #[test]
+    fn only_pending_can_execute() {
+        let (_d, s) = warden();
+        let mut p = proposal("x", ts(now()));
+        p.status = Status::Rejected;
+        assert!(s.execute(&mut p, "test").is_err());
+    }
+}
