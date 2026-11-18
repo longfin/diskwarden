@@ -128,8 +128,13 @@ fn reprobe(s: &Arc<Warden>, pid: &str, proxy: &EventLoopProxy<Ev>) {
 /// Unprobed, so the window opens immediately; see [`reprobe`].
 fn render(s: &Warden, pid: &str) -> Result<String> {
     let p = s.get(pid)?;
-    let free = disk::usage(&disk::root()).ok().map(|(f, _)| f);
-    Ok(report::page(&p, &s.offered(&p), free))
+    let live = disk::usage(&disk::root())
+        .ok()
+        .map(|(free, _)| report::Live {
+            free,
+            trend: s.trend(),
+        });
+    Ok(report::page(&p, &s.offered(&p), live.as_ref()))
 }
 
 fn free_now() -> String {

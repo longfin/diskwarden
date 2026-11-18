@@ -2,17 +2,35 @@
 //! in the review window (`diskwarden ui`). The page talks to Rust only via
 //! `window.ipc.postMessage({cmd, id})`; Rust answers with `__ms.done(...)`.
 use crate::actions::{Match, Risk, display, find};
+use crate::disk::Growth;
 use crate::judge::{Severity, Verdict};
 use crate::util::gb;
 use crate::warden::{ActionDone, Proposal, Status, verdict_str};
 
-fn trend(p: &Proposal) -> String {
-    match &p.disk.growth {
-        None => "n/a".into(),
-        Some(g) => match g.days_to_full {
-            Some(d) => format!("{}GB/day, ~{d}일 후 가득 참", g.consumed_per_day_gb),
-            None => format!("{}GB/day", g.consumed_per_day_gb),
-        },
+/// Disk state when the page is rendered (the proposal's own is from scan time).
+pub struct Live {
+    pub free: u64,
+    pub trend: Option<Growth>,
+}
+
+/// The 24h free-space trend in words.
+fn trend_text(g: Option<&Growth>) -> String {
+    let Some(g) = g else {
+        return "추세: 측정 중 (기록 1시간 뒤부터)".into();
+    };
+    let per_day = g.consumed_per_day_gb;
+    if per_day > 0.05 {
+        match g.days_to_full {
+            Some(d) => format!("하루 약 {per_day:.1}GB씩 줄어드는 중 · 약 {d:.0}일 후 가득 참"),
+            None => format!("하루 약 {per_day:.1}GB씩 줄어드는 중"),
+        }
+    } else if per_day < -0.05 {
+        format!(
+            "최근 {:.0}시간 동안 늘어나는 중 (정리 효과 포함)",
+            g.window_hours
+        )
+    } else {
+        "최근 큰 변화 없음".into()
     }
 }
 
@@ -92,9 +110,9 @@ pub fn markdown(p: &Proposal, actions: &[Match]) -> String {
             p.status.as_str()
         ),
         format!(
-            "- 여유 공간: {} · 추세: {}",
+            "- 여유 공간(스캔 시): {} · {}",
             gb(p.disk.free as f64),
-            trend(p)
+            trend_text(p.disk.growth.as_ref())
         ),
         format!(
             "- 예상 확보: **{}** ({} items)",
@@ -307,9 +325,9 @@ fn hhmm(ts: &str) -> &str {
     ts.get(11..16).unwrap_or(ts)
 }
 
-/// The review window's page. `free_now` is the current free space; the
-/// proposal's own figure is from scan time and goes stale as you clean.
-pub fn page(p: &Proposal, actions: &[Match], free_now: Option<u64>) -> String {
+/// The review window's page. `live` is the disk right now; without it the
+/// proposal's scan-time figures are shown (they go stale as you clean).
+pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
     let (j, d) = (&p.judgment, &p.digest);
     let max = d.sections.iter().map(|s| s.bytes).fold(1.0, f64::max);
     let acts: String = actions
@@ -451,7 +469,7 @@ pub fn page(p: &Proposal, actions: &[Match], free_now: Option<u64>) -> String {
 <title>diskwarden</title><style>{STYLE}</style></head><body><main>
 <div class=head><div><h1>디스크 정리</h1><div class=dim>{id} · {created} · 트리거: {reason} · Mole {mv}</div></div>
 <button id=rescan data-cmd=rescan title="mo clean --dry-run 을 다시 돌립니다 (삭제 안 함)">다시 스캔</button></div>
-<div class=kpis><div><span class=dim>여유 공간 (지금)</span><b id=free>{free}</b><span class=dim>스캔 시 {free_scan} · 추세 {trend}</span></div></div>
+<div class=kpis><div><span class=dim>여유 공간 (지금)</span><b id=free>{free}</b><span class=dim>스캔 시 {free_scan} · {trend}</span></div></div>
 <div class=card>{summary}</div>
 <h2>바로 실행 (건별)</h2>{acts_block}
 {done_block}
@@ -468,9 +486,11 @@ pub fn page(p: &Proposal, actions: &[Match], free_now: Option<u64>) -> String {
         mv = esc(&d.mole_version),
         pot = gb(d.potential_bytes),
         items = d.potential_items,
-        free = gb(free_now.unwrap_or(p.disk.free) as f64),
+        free = gb(live.map_or(p.disk.free, |l| l.free) as f64),
         free_scan = gb(p.disk.free as f64),
-        trend = esc(&trend(p)),
+        trend = esc(&trend_text(
+            live.map_or(p.disk.growth.as_ref(), |l| l.trend.as_ref())
+        )),
         engine = esc(&engine_label(&j.engine)),
         summary = esc(&j.summary_ko),
         risk_block = if risks.is_empty() {
@@ -495,6 +515,22 @@ mod tests {
     #[test]
     fn escapes_and_code_spans() {
         assert_eq!(inline("run `a<b>` now"), "run <code>a&lt;b&gt;</code> now");
+    }
+
+    #[test]
+    fn trend_in_words() {
+        let g = |per_day, days| Growth {
+            window_hours: 6.0,
+            consumed_per_day_gb: per_day,
+            days_to_full: days,
+        };
+        assert!(trend_text(None).contains("측정 중"));
+        assert_eq!(
+            trend_text(Some(&g(2.34, Some(12.0)))),
+            "하루 약 2.3GB씩 줄어드는 중 · 약 12일 후 가득 참"
+        );
+        assert!(trend_text(Some(&g(-30.0, None))).contains("늘어나는 중"));
+        assert_eq!(trend_text(Some(&g(0.0, None))), "최근 큰 변화 없음");
     }
 
     #[test]
