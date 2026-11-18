@@ -378,6 +378,9 @@ mod tests {
             display(&["docker", "image", "prune", "-f"]),
             "docker image prune -f"
         );
-        assert!(expand("~/.Trash").ends_with("/.Trash") && !expand("~/.Trash").starts_with('~'));
+        // Compare as paths: the separator is `\` on Windows.
+        let p = expand("~/.Trash");
+        assert!(std::path::Path::new(&p).ends_with(".Trash") && !p.starts_with('~'));
+        assert_eq!(expand("plain"), "plain");
     }
 }
