@@ -54,6 +54,24 @@ pub fn basis(m: &Match) -> String {
     }
 }
 
+/// Who made the plan verdict, in words: `llm:haiku+guard` → "Haiku + 고정 규칙".
+fn engine_label(engine: &str) -> String {
+    let (base, guard) = match engine.strip_suffix("+guard") {
+        Some(b) => (b, " + 고정 규칙"),
+        None => (engine, ""),
+    };
+    let who = match base.strip_prefix("llm:") {
+        Some(model) => {
+            let mut c = model.chars();
+            c.next()
+                .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+        }
+        None if base == "rules" => "고정 규칙 (LLM 미사용)".into(),
+        None => base.to_string(),
+    };
+    format!("{who}{guard}")
+}
+
 fn est_span(m: &Match) -> String {
     // Unprobed pages show a placeholder that `__ms.keep` fills or hides.
     let label = m
@@ -178,6 +196,9 @@ h1{font-size:19px;margin:0 0 2px} h2{font-size:12px;margin:26px 0 8px;color:var(
 .kpis>div{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
 .kpis b{display:block;font-size:21px;font-variant-numeric:tabular-nums}
 .v-approve{color:var(--accent)} .v-hold{color:var(--warn)}
+.plan-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap;padding-bottom:10px;margin-bottom:6px;border-bottom:1px solid var(--line)}
+.plan-size{font-size:19px;font-variant-numeric:tabular-nums}
+.plan-risks{margin-top:12px}
 .act{display:grid;grid-template-columns:1fr auto;gap:4px 12px;padding:12px 14px;border-bottom:1px solid var(--line)}
 .act:last-child{border-bottom:0}
 .act .t{font-weight:600} .act .btns{grid-row:1/3;grid-column:2;display:flex;gap:6px;align-items:start}
@@ -419,20 +440,27 @@ pub fn page(p: &Proposal, actions: &[Match], free_now: Option<u64>) -> String {
             )
         })
         .collect();
-    let verdict = verdict_str(j.verdict);
+    // The AI verdict is about the whole Mole plan only, so it lives in that
+    // section's header, next to its size, risks and run button.
+    let (verdict_class, verdict_text) = match j.verdict {
+        Verdict::Approve => ("v-approve", "실행해도 안전"),
+        Verdict::Hold => ("v-hold", "확인 필요"),
+    };
     format!(
         r#"<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>diskwarden</title><style>{STYLE}</style></head><body><main>
 <div class=head><div><h1>디스크 정리</h1><div class=dim>{id} · {created} · 트리거: {reason} · Mole {mv}</div></div>
 <button id=rescan data-cmd=rescan title="mo clean --dry-run 을 다시 돌립니다 (삭제 안 함)">다시 스캔</button></div>
-<div class=kpis><div><span class=dim>Mole 전체 계획</span><b>{pot}</b><span class=dim>{items} items</span></div>
-<div><span class=dim>여유 공간 (지금)</span><b id=free>{free}</b><span class=dim>스캔 시 {free_scan} · 추세 {trend}</span></div>
-<div><span class=dim>판단</span><b class="v-{verdict}">{verdict}</b><span class=dim>{engine}</span></div></div>
+<div class=kpis><div><span class=dim>여유 공간 (지금)</span><b id=free>{free}</b><span class=dim>스캔 시 {free_scan} · 추세 {trend}</span></div></div>
 <div class=card>{summary}</div>
 <h2>바로 실행 (건별)</h2>{acts_block}
 {done_block}
-<h2>Mole 전체 정리 (mo clean)</h2><div class=card>{stale}{sections}{plan_actions}</div>
-{risk_block}{sugg_block}
+<h2>Mole 전체 정리 (mo clean)</h2>
+<div class=card>
+<div class=plan-head><div><b class=plan-size>{pot}</b> <span class=dim>{items}개 항목 · 캐시·로그 일괄 삭제(영구)</span></div>
+<div class=plan-verdict><span class=dim>AI 검토</span> <b class="{verdict_class}">{verdict_text}</b> <span class=dim>{engine}</span></div></div>
+{stale}{sections}{risk_block}{plan_actions}</div>
+{sugg_block}
 </main><div class=toast></div><script>{SCRIPT}</script></body></html>"#,
         id = esc(&p.id),
         created = esc(&p.created_at),
@@ -443,12 +471,12 @@ pub fn page(p: &Proposal, actions: &[Match], free_now: Option<u64>) -> String {
         free = gb(free_now.unwrap_or(p.disk.free) as f64),
         free_scan = gb(p.disk.free as f64),
         trend = esc(&trend(p)),
-        engine = esc(&j.engine),
+        engine = esc(&engine_label(&j.engine)),
         summary = esc(&j.summary_ko),
         risk_block = if risks.is_empty() {
             String::new()
         } else {
-            format!("<h2>위험</h2><div class=card><ul>{risks}</ul></div>")
+            format!("<div class=plan-risks><div class=dim>주의할 점</div><ul>{risks}</ul></div>")
         },
         sugg_block = if sugg.is_empty() {
             String::new()
@@ -467,6 +495,22 @@ mod tests {
     #[test]
     fn escapes_and_code_spans() {
         assert_eq!(inline("run `a<b>` now"), "run <code>a&lt;b&gt;</code> now");
+    }
+
+    #[test]
+    fn verdict_lives_with_the_plan() {
+        assert_eq!(engine_label("llm:haiku"), "Haiku");
+        assert_eq!(engine_label("llm:haiku+guard"), "Haiku + 고정 규칙");
+        assert_eq!(engine_label("rules"), "고정 규칙 (LLM 미사용)");
+        let p = crate::warden::tests::proposal("p", crate::util::ts(crate::util::now()));
+        let html = page(&p, &[], None);
+        let plan = html.find("Mole 전체 정리 (mo clean)").unwrap();
+        let verdict = html.find("AI 검토").unwrap();
+        assert!(
+            verdict > plan,
+            "verdict is inside the plan section, not at the top"
+        );
+        assert!(html.contains("확인 필요"), "fixture has Trash → hold");
     }
 
     #[test]
