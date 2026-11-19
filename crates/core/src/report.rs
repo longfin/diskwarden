@@ -15,6 +15,13 @@ pub struct Live {
     /// The agent-worktree section: None hides it, "" shows "찾는 중…" until
     /// `__ms.wts(worktree_section(..))` arrives, otherwise that html, already found.
     pub worktrees: Option<String>,
+    /// The Trash is empty now, so a scan-time "would empty Trash" risk is moot.
+    pub trash_empty: bool,
+}
+
+/// A scan-time risk that no longer applies, judged against the disk now.
+fn resolved(item: &str, live: Option<&Live>) -> bool {
+    live.is_some_and(|l| l.trash_empty) && item.to_lowercase().starts_with("trash")
 }
 
 /// The 24h free-space trend in words.
@@ -241,7 +248,7 @@ summary{display:grid;grid-template-columns:1fr 2fr auto auto;gap:10px;align-item
 .bar{height:7px;background:var(--line);border-radius:4px;overflow:hidden} .bar i{display:block;height:100%;background:var(--accent)}
 .num{font-variant-numeric:tabular-nums}
 ul{padding-left:18px;margin:6px 0} li{margin:5px 0}
-.risk.high b{color:var(--bad)} .risk.medium b{color:var(--warn)} .risk.low b{color:var(--dim)}
+.risk.resolved{opacity:.6} .risk.resolved b{color:var(--accent)} .risk.high b{color:var(--bad)} .risk.medium b{color:var(--warn)} .risk.low b{color:var(--dim)}
 code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:12px}
 .head{display:flex;justify-content:space-between;align-items:start;gap:12px}
 .act{transition:opacity .5s,transform .5s} .act.gone{opacity:0;transform:translateX(24px)}
@@ -494,7 +501,14 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
         .sections
         .iter()
         .map(|s| {
-            let entries: String = s.entries.iter().map(|e| format!("<li>{}</li>", esc(&e.what))).collect();
+            let entries: String = s
+                .entries
+                .iter()
+                .map(|e| {
+                    let now = if resolved(&e.what, live) { " <span class=dim>· 지금은 비어 있음</span>" } else { "" };
+                    format!("<li>{}{now}</li>", esc(&e.what))
+                })
+                .collect();
             let more = if s.entry_count > s.entries.len() {
                 format!("<li class=dim>외 {}건</li>", s.entry_count - s.entries.len())
             } else {
@@ -510,8 +524,18 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
             )
         })
         .collect();
+    // Held only for high risks that have since gone away (e.g. Trash already
+    // emptied): no longer needs the "I checked the risks" box.
+    let high: Vec<_> = j
+        .risks
+        .iter()
+        .filter(|r| r.severity == Severity::High)
+        .collect();
+    let cleared = j.verdict == Verdict::Hold
+        && !high.is_empty()
+        && high.iter().all(|r| resolved(&r.item, live));
     let plan_actions = if p.status == Status::Pending {
-        let hold = j.verdict == Verdict::Hold;
+        let hold = j.verdict == Verdict::Hold && !cleared;
         format!(
             r#"<div class="plan-actions">{ack}<button id="approve" data-cmd="approve" class="primary">mo clean 전체 실행 ({pot})</button><button id="reject" data-cmd="reject">이 제안 거절</button></div>"#,
             ack = if hold {
@@ -531,6 +555,12 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
         .risks
         .iter()
         .map(|r| {
+            if resolved(&r.item, live) {
+                return format!(
+                    "<li class=\"risk resolved\"><b>해소</b> <s>{}</s><div class=dim>휴지통이 지금 비어 있어서 해당 없음</div></li>",
+                    esc(&r.item)
+                );
+            }
             format!(
                 "<li class=\"risk {0}\"><b>{0}</b> {1}<div class=dim>{2}</div></li>",
                 sev(r.severity),
@@ -556,6 +586,7 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
     // section's header, next to its size, risks and run button.
     let (verdict_class, verdict_text) = match j.verdict {
         Verdict::Approve => ("v-approve", "실행해도 안전"),
+        Verdict::Hold if cleared => ("v-approve", "확인 필요였던 항목 해소됨"),
         Verdict::Hold => ("v-hold", "확인 필요"),
     };
     format!(
@@ -638,6 +669,31 @@ mod tests {
         );
         assert!(trend_text(Some(&g(-30.0, None))).contains("늘어나는 중"));
         assert_eq!(trend_text(Some(&g(0.0, None))), "최근 큰 변화 없음");
+    }
+
+    #[test]
+    fn emptied_trash_clears_its_risk() {
+        let p = crate::warden::tests::proposal("p", crate::util::ts(crate::util::now()));
+        assert!(
+            p.judgment
+                .risks
+                .iter()
+                .any(|r| r.item.to_lowercase().starts_with("trash"))
+        );
+        let live = |trash_empty| Live {
+            free: 1,
+            trend: None,
+            worktrees: None,
+            trash_empty,
+        };
+        let full = page(&p, &[], Some(&live(false)));
+        assert!(full.contains(r#"id="ack""#) && full.contains("확인 필요"));
+        let empty = page(&p, &[], Some(&live(true)));
+        assert!(empty.contains("risk resolved") && empty.contains("지금은 비어 있음"));
+        assert!(
+            !empty.contains(r#"id="ack""#),
+            "no ack box once the only high risk is gone"
+        );
     }
 
     #[test]

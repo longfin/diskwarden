@@ -168,6 +168,7 @@ fn render(s: &Warden, pid: &str, found: &Found) -> Result<String> {
             free,
             trend: s.trend(),
             worktrees,
+            trash_empty: diskwarden_core::probe::trash_empty(),
         });
     Ok(report::page(&p, &s.offered(&p), live.as_ref()))
 }

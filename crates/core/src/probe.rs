@@ -197,6 +197,19 @@ fn output(argv: &[&str]) -> Option<String> {
 }
 
 /// `docker system df --format '{{json .}}'` → Type → reclaimable bytes.
+/// True when the user's Trash is verifiably empty right now (macOS; a
+/// leftover `.DS_Store` doesn't count). Unreadable or elsewhere: false.
+pub fn trash_empty() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    std::fs::read_dir(Path::new(&home).join(".Trash"))
+        .is_ok_and(|mut d| d.all(|e| e.is_ok_and(|e| e.file_name() == ".DS_Store")))
+}
+
 pub fn parse_docker_df(text: &str) -> HashMap<String, f64> {
     text.lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
