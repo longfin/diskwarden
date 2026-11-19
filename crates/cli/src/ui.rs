@@ -11,10 +11,14 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use diskwarden_core::actions::{self, Match};
 use diskwarden_core::util::{gb, run_with_timeout};
+use diskwarden_core::worktrees::Worktree;
 use diskwarden_core::{Status, TickOutcome, Warden, disk, report};
 
 /// The proposal the window shows; "다시 스캔" switches it to the new one.
 type Shown = Arc<Mutex<String>>;
+/// Agent worktrees as last found (None until the first search finishes).
+/// Only paths in here can be removed from the page.
+type Found = Arc<Mutex<Option<Vec<Worktree>>>>;
 use serde_json::{Value, json};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
@@ -32,11 +36,16 @@ enum Ev {
     },
     /// After a run: the actions still worth offering, with fresh estimates.
     Keep(Vec<(String, String)>),
+    /// Agent-worktree section html, once found.
+    Worktrees(String),
+    /// Worktrees removed by "모두 삭제": (path, freed).
+    Removed(Vec<(String, String)>),
 }
 
 pub fn run(s: Warden, id: &str) -> Result<()> {
     let s = Arc::new(s);
     let pid: Shown = Arc::new(Mutex::new(s.get(id)?.id));
+    let found: Found = Arc::new(Mutex::new(None));
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     let proxy = event_loop.create_proxy();
     let window = WindowBuilder::new()
@@ -50,11 +59,11 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
 
     let probe_proxy = proxy.clone();
     let ipc = {
-        let (s, pid) = (s.clone(), pid.clone());
-        move |req: wry::http::Request<String>| handle(&s, &pid, req.body(), &proxy)
+        let (s, pid, found) = (s.clone(), pid.clone(), found.clone());
+        move |req: wry::http::Request<String>| handle(&s, &pid, &found, req.body(), &proxy)
     };
     let builder = WebViewBuilder::new()
-        .with_html(render(&s, &shown(&pid))?)
+        .with_html(render(&s, &shown(&pid), &found)?)
         .with_ipc_handler(ipc);
     #[cfg(target_os = "linux")]
     let webview = {
@@ -66,6 +75,17 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
     let webview = builder.build(&window)?;
     // The page is up instantly with "확인 중…"; probes (seconds) fill it in.
     reprobe(&s, &shown(&pid), &probe_proxy);
+    if s.cfg.worktrees.enabled {
+        let (s, found, proxy) = (s.clone(), found.clone(), probe_proxy.clone());
+        thread::spawn(move || {
+            let wts = s.worktrees();
+            let html = report::worktree_section(&wts, s.cfg.worktrees.min_idle_days);
+            if let Ok(mut g) = found.lock() {
+                *g = Some(wts);
+            }
+            let _ = proxy.send_event(Ev::Worktrees(html));
+        });
+    }
 
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
@@ -82,7 +102,7 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
                 reload,
             }) => {
                 if reload {
-                    if let Ok(html) = render(&s, &shown(&pid)) {
+                    if let Ok(html) = render(&s, &shown(&pid), &found) {
                         let _ = webview.load_html(&html);
                     }
                     return;
@@ -97,6 +117,12 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
             }
             Event::UserEvent(Ev::Keep(keep)) => {
                 let _ = webview.evaluate_script(&format!("__ms.keep({})", json!(keep)));
+            }
+            Event::UserEvent(Ev::Worktrees(html)) => {
+                let _ = webview.evaluate_script(&format!("__ms.wts({})", json!(html)));
+            }
+            Event::UserEvent(Ev::Removed(list)) => {
+                let _ = webview.evaluate_script(&format!("__ms.removed({})", json!(list)));
             }
             _ => {}
         }
@@ -126,13 +152,22 @@ fn reprobe(s: &Arc<Warden>, pid: &str, proxy: &EventLoopProxy<Ev>) {
 }
 
 /// Unprobed, so the window opens immediately; see [`reprobe`].
-fn render(s: &Warden, pid: &str) -> Result<String> {
+fn render(s: &Warden, pid: &str, found: &Found) -> Result<String> {
     let p = s.get(pid)?;
+    let worktrees = s.cfg.worktrees.enabled.then(|| {
+        found
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|w| report::worktree_section(&w, s.cfg.worktrees.min_idle_days))
+            .unwrap_or_default()
+    });
     let live = disk::usage(&disk::root())
         .ok()
         .map(|(free, _)| report::Live {
             free,
             trend: s.trend(),
+            worktrees,
         });
     Ok(report::page(&p, &s.offered(&p), live.as_ref()))
 }
@@ -144,17 +179,24 @@ fn free_now() -> String {
 }
 
 /// Parse a page request and run it off the UI thread.
-fn handle(s: &Arc<Warden>, shown_pid: &Shown, body: &str, proxy: &EventLoopProxy<Ev>) {
+fn handle(
+    s: &Arc<Warden>,
+    shown_pid: &Shown,
+    found: &Found,
+    body: &str,
+    proxy: &EventLoopProxy<Ev>,
+) {
     let Ok(v) = serde_json::from_str::<Value>(body) else {
         return;
     };
     let req = v["req"].as_u64().unwrap_or(0);
     let cmd = v["cmd"].as_str().unwrap_or("").to_string();
     let id = v["id"].as_str().unwrap_or("").to_string();
-    let (s, pid, shown_pid, proxy) = (
+    let (s, pid, shown_pid, found, proxy) = (
         s.clone(),
         shown(shown_pid),
         shown_pid.clone(),
+        found.clone(),
         proxy.clone(),
     );
     thread::spawn(move || {
@@ -204,6 +246,46 @@ fn handle(s: &Arc<Warden>, shown_pid: &Shown, body: &str, proxy: &EventLoopProxy
                             reply(true, "터미널에서 열었어요".into(), None);
                         }
                     }
+                }
+                "rmwt" => {
+                    let wt = take_found(&found, |w| w.path.to_string_lossy() == id)
+                        .into_iter()
+                        .next()
+                        .context("not in the list this window found")?;
+                    match s.remove_worktree(&wt, Some(&pid)) {
+                        Ok(b) => reply(true, format!("삭제: {}", wt.name()), Some(gb(b as f64))),
+                        Err(e) => {
+                            put_back(&found, vec![wt]);
+                            reply(false, format!("삭제 안 함 — {e:#}"), None);
+                        }
+                    }
+                }
+                "rmwt-all" => {
+                    let min = s.cfg.worktrees.min_idle_days;
+                    let todo = take_found(&found, |w| w.blockers(min).is_empty());
+                    let (mut done, mut kept, mut total) = (vec![], vec![], 0u64);
+                    for wt in todo {
+                        match s.remove_worktree(&wt, Some(&pid)) {
+                            Ok(b) => {
+                                total += b;
+                                done.push((wt.path.to_string_lossy().into_owned(), gb(b as f64)));
+                            }
+                            Err(_) => kept.push(wt),
+                        }
+                    }
+                    let text = if kept.is_empty() {
+                        format!("{}개 삭제 · {} 확보", done.len(), gb(total as f64))
+                    } else {
+                        format!(
+                            "{}개 삭제 · {} 확보 · {}개는 그새 바뀌어서 남겨 둠",
+                            done.len(),
+                            gb(total as f64),
+                            kept.len()
+                        )
+                    };
+                    put_back(&found, kept);
+                    let _ = proxy.send_event(Ev::Removed(done));
+                    reply(true, text, None);
                 }
                 "approve" => {
                     let mut p = s.get(&pid)?;
@@ -271,6 +353,28 @@ fn handle(s: &Arc<Warden>, shown_pid: &Shown, body: &str, proxy: &EventLoopProxy
             reply(false, format!("오류: {e:#}"), None);
         }
     });
+}
+
+/// Take matching worktrees out of the found list (they're being removed).
+fn take_found(found: &Found, f: impl Fn(&Worktree) -> bool) -> Vec<Worktree> {
+    let Ok(mut g) = found.lock() else {
+        return vec![];
+    };
+    let Some(list) = g.as_mut() else {
+        return vec![];
+    };
+    let (take, keep): (Vec<_>, Vec<_>) = list.drain(..).partition(|w| f(w));
+    *list = keep;
+    take
+}
+
+/// A removal that git refused stays listed.
+fn put_back(found: &Found, wts: Vec<Worktree>) {
+    if let Ok(mut g) = found.lock()
+        && let Some(list) = g.as_mut()
+    {
+        list.extend(wts);
+    }
 }
 
 /// Only actions the page was rendered with may run.

@@ -14,3 +14,13 @@ notify = true
 enabled = true
 model = "haiku"             # passed to `claude -p --model`
 timeout_seconds = 120
+
+# Git worktrees left behind by coding agents. Only ones whose removal loses
+# nothing (clean, every commit on a remote, not locked, idle) can be removed,
+# via `git worktree remove` (no --force). Branches are kept.
+[worktrees]
+enabled = true
+roots = ["~"]
+search_depth = 3
+patterns = ["/.claude/worktrees/", "/.codex/worktrees/", "/.cursor/worktrees/"]
+min_idle_days = 3

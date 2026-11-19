@@ -16,6 +16,7 @@ use crate::report;
 use crate::util::{
     gb, hours_since, load_json, now, parse_ts, run_with_timeout, save_json, ts, write_atomic,
 };
+use crate::worktrees::{self, Worktree};
 
 /// Result of a per-item action.
 pub struct ActionRun {
@@ -505,34 +506,72 @@ impl Warden {
         // trust the tool's own "reclaimed" figure when it gives one.
         let freed = crate::probe::parse_reclaimed(&output)
             .map_or(host_delta, |r| (r as i64).max(host_delta));
-        let record =
-            serde_json::json!({"ts": ts(now()), "id": a.id, "exit": exit, "freed_bytes": freed});
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.state.join("actions.jsonl"))?;
-        writeln!(f, "{record}")?;
+        self.record(a.id, exit, freed, proposal)?;
         self.log(&format!(
             "action {} done: exit={exit:?} freed={}",
             a.id,
             gb(freed as f64)
         ));
+        Ok(ActionRun {
+            exit,
+            freed_bytes: freed,
+            output,
+        })
+    }
+
+    /// Append to actions.jsonl and, if given, to the proposal's done list.
+    fn record(
+        &self,
+        id: &str,
+        exit: Option<i32>,
+        freed: i64,
+        proposal: Option<&str>,
+    ) -> Result<()> {
+        let record =
+            serde_json::json!({"ts": ts(now()), "id": id, "exit": exit, "freed_bytes": freed});
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.state.join("actions.jsonl"))?;
+        writeln!(f, "{record}")?;
         if let Some(pid) = proposal
             && let Ok(mut p) = self.get(pid)
         {
             p.actions_done.push(ActionDone {
-                id: a.id.to_string(),
+                id: id.to_string(),
                 at: ts(now()),
                 exit,
                 freed_bytes: freed,
             });
             self.save(&p)?;
         }
-        Ok(ActionRun {
-            exit,
-            freed_bytes: freed,
-            output,
-        })
+        Ok(())
+    }
+
+    /// Agent worktrees under the configured roots (slow-ish: sizes every tree).
+    pub fn worktrees(&self) -> Vec<Worktree> {
+        worktrees::find(&self.cfg.worktrees)
+    }
+
+    /// Re-check and remove one agent worktree; recorded like an action
+    /// (id `worktree:<path>`).
+    pub fn remove_worktree(&self, wt: &Worktree, proposal: Option<&str>) -> Result<u64> {
+        let id = format!("{}{}", worktrees::ID_PREFIX, wt.path.display());
+        match worktrees::remove(wt, self.cfg.worktrees.min_idle_days) {
+            Ok(bytes) => {
+                self.record(&id, Some(0), bytes as i64, proposal)?;
+                self.log(&format!(
+                    "worktree removed: {} ({})",
+                    wt.path.display(),
+                    gb(bytes as f64)
+                ));
+                Ok(bytes)
+            }
+            Err(e) => {
+                self.log(&format!("worktree kept: {}: {e:#}", wt.path.display()));
+                Err(e)
+            }
+        }
     }
 
     pub fn reject(&self, p: &mut Proposal) -> Result<()> {

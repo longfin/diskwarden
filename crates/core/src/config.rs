@@ -27,6 +27,7 @@ pub struct Config {
     pub interval_seconds: u64,
     pub notify: bool,
     pub llm: LlmConfig,
+    pub worktrees: WorktreeConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +37,37 @@ pub struct LlmConfig {
     /// Passed to `claude -p --model`.
     pub model: String,
     pub timeout_seconds: u64,
+}
+
+/// Git worktrees left behind by coding agents (see `worktrees`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorktreeConfig {
+    pub enabled: bool,
+    /// Where to look for repositories (`~` expands).
+    pub roots: Vec<String>,
+    /// How many directory levels below each root to look for repositories.
+    pub search_depth: usize,
+    /// A linked worktree counts as an agent's when its path contains one of these.
+    pub patterns: Vec<String>,
+    /// Untouched for at least this long before it is offered for removal.
+    pub min_idle_days: f64,
+}
+
+impl Default for WorktreeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            roots: vec!["~".into()],
+            search_depth: 3,
+            patterns: vec![
+                "/.claude/worktrees/".into(),
+                "/.codex/worktrees/".into(),
+                "/.cursor/worktrees/".into(),
+            ],
+            min_idle_days: 3.0,
+        }
+    }
 }
 
 impl Default for Config {
@@ -52,6 +84,7 @@ impl Default for Config {
             interval_seconds: 900,
             notify: true,
             llm: LlmConfig::default(),
+            worktrees: WorktreeConfig::default(),
         }
     }
 }

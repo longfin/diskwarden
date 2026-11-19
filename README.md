@@ -42,6 +42,16 @@ LLM이 명령을 만들지 않는다. [`actions.rs`](crates/core/src/actions.rs)
 
 Docker 볼륨처럼 데이터가 있을 수 있는 대상은 카탈로그에 없다. 실행 버튼은 두 번 눌러야 동작한다.
 
+## 에이전트 worktree
+Claude Code · Codex · Cursor가 작업마다 만들고 남겨 둔 git worktree(`.claude/worktrees/`, `.codex/worktrees/`, `.cursor/worktrees/`)를 찾는다. 홈 아래 3단계까지 저장소를 찾아 각 저장소의 `git worktree list`로 확인한다. 지워도 잃을 게 없는 것만 삭제할 수 있다:
+
+- 커밋 안 한 변경·추적 안 되는 파일 없음
+- HEAD의 모든 커밋이 원격 브랜치에 있음 (원격이 없으면 보류)
+- 실행 중인 세션이 잠그지 않음 — Claude Code 잠금의 pid·시작 시각으로 확인하고, 끝난 세션의 잠금은 풀고 지운다
+- 3일 넘게 git 활동 없음
+
+삭제는 누르는 순간 다시 확인한 뒤 `git worktree remove`(`--force` 없음)로 한다. 브랜치는 지우지 않는다. 검토 창의 "에이전트 worktree" 섹션, 또는 `diskwarden worktrees [--clean]`. 패턴·경로·기간은 `[worktrees]` 설정.
+
 ## 빌드 / 설치
 ```bash
 cargo install --path crates/cli                          # GUI(트레이·검토 창·알림) 포함
@@ -57,6 +67,7 @@ diskwarden ui [id]            # 검토 창
 diskwarden actions [id]       # 건별 액션 목록
 diskwarden run <action>       # 미리보기 → 확인 → 실행
 diskwarden approve [id]       # Mole 전체 계획 실행 (재검증)
+diskwarden worktrees [--clean] # 에이전트가 남긴 worktree 목록 / 안전한 것 삭제
 diskwarden reject [id] · show [id] · status · tray
 ```
 설정: [`config.example.toml`](config.example.toml) → `~/.config/diskwarden/config.toml` (Windows: `%APPDATA%`).

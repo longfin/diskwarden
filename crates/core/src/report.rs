@@ -6,11 +6,15 @@ use crate::disk::Growth;
 use crate::judge::{Severity, Verdict};
 use crate::util::gb;
 use crate::warden::{ActionDone, Proposal, Status, verdict_str};
+use crate::worktrees::{ID_PREFIX, Lock, Worktree};
 
 /// Disk state when the page is rendered (the proposal's own is from scan time).
 pub struct Live {
     pub free: u64,
     pub trend: Option<Growth>,
+    /// The agent-worktree section: None hides it, "" shows "찾는 중…" until
+    /// `__ms.wts(worktree_section(..))` arrives, otherwise that html, already found.
+    pub worktrees: Option<String>,
 }
 
 /// The 24h free-space trend in words.
@@ -243,6 +247,7 @@ code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:12px}
 .act{transition:opacity .5s,transform .5s} .act.gone{opacity:0;transform:translateX(24px)}
 #acts:not(:has(.act)){display:none}
 [hidden]{display:none!important}
+#wts .act{padding:10px 0} .wt-held summary{display:block;padding:8px 0;color:var(--dim)} .wt-held .act:last-child{border-bottom:0}
 .plan-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px}
 .toast{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none}
 .toast.show{opacity:.95}
@@ -259,12 +264,12 @@ window.__ms={ done(req,ok,text,freed){ busy=false; setBusy(false); const cb=pend
   free(t){ const el=$('#free'); if(el) el.textContent=t; },
   // Re-probed after a run: drop cards with nothing left, refresh estimates.
   keep(list){ const m=new Map(list);
-    $$('.act').forEach(c=>{ if(c.classList.contains('gone')) return;
-      if(!m.has(c.dataset.id)){ c.classList.add('gone'); setTimeout(()=>{ c.remove(); if(!$('.act')) $('#acts-empty').hidden=false; },600); return; }
+    $$('#acts .act').forEach(c=>{ if(c.classList.contains('gone')) return;
+      if(!m.has(c.dataset.id)){ c.classList.add('gone'); setTimeout(()=>{ c.remove(); if(!$('#acts .act')) $('#acts-empty').hidden=false; },600); return; }
       const e=$('.est',c), l=m.get(c.dataset.id); if(e){ e.textContent=l||''; e.hidden=!l; } }); } };
 function arm(btn,label,go){ if(btn.classList.contains('armed')){ btn.classList.remove('armed'); btn.textContent=label; go(); return; }
   btn.classList.add('armed'); btn.textContent='확인: 실행'; setTimeout(()=>{ if(btn.classList.contains('armed')){ btn.classList.remove('armed'); btn.textContent=label; } },3500); }
-$$('.act').forEach(card=>{
+$$('#acts .act').forEach(card=>{
   const id=card.dataset.id, out=$('.out',card), pre=$('pre',card);
   const show=(ok,text,freed)=>{ pre.textContent=(text||'(출력 없음)')+(freed!=null?`\n\n→ ${ok?'완료':'실패'} · 확보 ${freed}`:''); out.classList.add('show'); sync(); };
   const pv=$('button[data-cmd=preview]',card);
@@ -290,9 +295,24 @@ function finish(card,freed){
     const li=document.createElement('li'); li.textContent='✓ '+card.dataset.title+' ';
     const s=document.createElement('span'); s.className='dim'; s.textContent=`· 확보 ${freed} · 방금`; li.appendChild(s);
     $('#done').appendChild(li); $('#done-block').hidden=false;
-    if(!$('.act')) $('#acts-empty').hidden=false;
+    if(!$('#acts .act')) $('#acts-empty').hidden=false;
+    wtRecount();
   },600);
 }
+// Agent worktrees arrive after the page (sizing takes a while).
+const fmtGB=b=>(b/1e9).toFixed(2)+'GB';
+function wtRecount(){ const rows=$$('#wt-safe .act'), t=$('#wt-total'), c=$('#wt-count');
+  if(!t) return; if(!rows.length){ t.closest('.plan-head').innerHTML='<div class=dim>지울 수 있는 worktree를 모두 정리했어요.</div>'; return; }
+  t.textContent=fmtGB(rows.reduce((s,r)=>s+(+r.dataset.bytes),0)); c.textContent=rows.length; }
+__ms.wts=html=>{ const box=$('#wts'); if(!box) return; box.innerHTML=html;
+  $$('#wt-safe .act').forEach(row=>{ const b=$('button[data-cmd=rmwt]',row), label=b.textContent;
+    b.onclick=()=>arm(b,label,()=>{ b.textContent='삭제 중…'; send('rmwt',row.dataset.id,(ok,t,freed)=>{ b.textContent=label;
+      if(!ok){ toast(t); return; } toast(`삭제 · ${freed} 확보`); finish(row,freed); }); }); });
+  const all=$('#rmwt-all'); if(all){ const label=all.textContent; all.onclick=()=>arm(all,label,()=>{ all.textContent='삭제 중…';
+    send('rmwt-all','',(ok,t)=>{ all.textContent=label; toast(t); }); }); } };
+{ const w=$('#wts'); if(w&&w.dataset.ready) __ms.wts(w.innerHTML); } // already found: bind its buttons
+// rmwt-all reports each removal as [path, freed].
+__ms.removed=list=>list.forEach(([p,freed])=>{ const row=$$('#wt-safe .act').find(r=>r.dataset.id===p); if(row) finish(row,freed); });
 const rescan=$('#rescan'); if(rescan) rescan.onclick=()=>{ rescan.textContent='스캔 중… (몇 분 걸려요)'; send('rescan','',(ok,t)=>{ rescan.textContent='다시 스캔'; toast(t); }); };
 const ack=$('#ack'), approve=$('#approve');
 if(ack&&approve){ approve.dataset.locked='1'; approve.disabled=true; ack.onchange=()=>{ approve.disabled=!ack.checked; approve.dataset.locked=ack.checked?'':'1'; }; }
@@ -307,17 +327,91 @@ fn finished(p: &Proposal, m: &Match) -> bool {
 }
 
 /// Successful runs (latest per action, in run order) with their catalog titles.
-fn done_list(p: &Proposal) -> Vec<(&'static str, &ActionDone)> {
+fn done_list(p: &Proposal) -> Vec<(String, &ActionDone)> {
     let mut seen = std::collections::HashSet::new();
     let mut v: Vec<_> = p
         .actions_done
         .iter()
         .rev()
         .filter(|d| d.ok() && seen.insert(d.id.as_str()))
-        .map(|d| (find(&d.id).map_or("(알 수 없는 액션)", |a| a.title), d))
+        .map(|d| (done_title(&d.id), d))
         .collect();
     v.reverse();
     v
+}
+
+fn done_title(id: &str) -> String {
+    if let Some(path) = id.strip_prefix(ID_PREFIX) {
+        let p = std::path::Path::new(path);
+        // <repo>/.claude/worktrees/<name>
+        let repo = p.ancestors().nth(3).and_then(|r| r.file_name());
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        return match repo {
+            Some(r) => format!("worktree 삭제 · {}/{name}", r.to_string_lossy()),
+            None => format!("worktree 삭제 · {name}"),
+        };
+    }
+    find(id).map_or("(알 수 없는 액션)".into(), |a| a.title.into())
+}
+
+/// The agent-worktree section body, pushed into the page once found.
+pub fn worktree_section(wts: &[Worktree], min_idle_days: f64) -> String {
+    if wts.is_empty() {
+        return "<div class=dim>Claude Code·Codex·Cursor가 남긴 worktree가 없어요.</div>".into();
+    }
+    let (safe, held): (Vec<_>, Vec<_>) = wts
+        .iter()
+        .partition(|w| w.blockers(min_idle_days).is_empty());
+    let total = |v: &[&Worktree]| gb(v.iter().map(|w| w.bytes as f64).sum());
+    let row = |w: &Worktree, button: bool| {
+        let mut why = w.blockers(min_idle_days).join(" · ");
+        if why.is_empty() && w.locked == Some(Lock::Stale) {
+            why = "끝난 세션이 남긴 잠금 (풀고 지워요)".into();
+        }
+        format!(
+            r#"<div class="act wt" data-id="{path}" data-title="worktree 삭제 · {name}" data-bytes="{bytes}"><div><span class="t">{name}</span><span class="est">{size}</span><span class="badge {cls}">{agent}</span></div>
+<div class="btns">{btn}</div>
+<div class="dim">{why}{sep}{branch} · {idle:.0}일 전 · <code>{path}</code></div></div>"#,
+            path = esc(&w.path.to_string_lossy()),
+            name = esc(&w.name()),
+            bytes = w.bytes,
+            size = gb(w.bytes as f64),
+            cls = if button { "safe" } else { "caution" },
+            agent = esc(&w.agent),
+            btn = if button {
+                r#"<button data-cmd="rmwt">삭제</button>"#
+            } else {
+                ""
+            },
+            why = esc(&why),
+            sep = if why.is_empty() { "" } else { " · " },
+            branch = esc(w.branch.as_deref().unwrap_or("detached")),
+            idle = w.idle_days,
+        )
+    };
+    let safe_rows: String = safe.iter().map(|w| row(w, true)).collect();
+    let head = if safe.is_empty() {
+        r#"<div class="plan-head"><div class=dim>지금 지워도 되는 건 없어요. 아래는 작업이 남아 있을 수 있어 건드리지 않습니다.</div></div>"#.to_string()
+    } else {
+        format!(
+            r#"<div class="plan-head"><div><b class=plan-size id=wt-total>{}</b> <span class=dim><span id=wt-count>{}</span>개 · 커밋 안 한 변경 없음 · 모든 커밋이 원격에 있음 · {min_idle_days:.0}일 넘게 안 씀</span></div><button id=rmwt-all data-cmd=rmwt-all class=primary>모두 삭제</button></div>"#,
+            total(&safe),
+            safe.len()
+        )
+    };
+    let held_block = if held.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<details class=wt-held><summary>보류 {}개 · {} <span class=dim>— 작업이 남아 있을 수 있어 건드리지 않아요</span></summary>{}</details>"#,
+            held.len(),
+            total(&held),
+            held.iter().map(|w| row(w, false)).collect::<String>()
+        )
+    };
+    format!(
+        r#"{head}<div id=wt-safe>{safe_rows}</div>{held_block}<div class=dim style="margin-top:8px">삭제는 <code>git worktree remove</code>(강제 옵션 없음)로, 누르는 순간 다시 확인한 뒤 실행해요. 브랜치는 지우지 않습니다.</div>"#
+    )
 }
 
 /// "HH:MM" from an RFC 3339 timestamp, for compact display.
@@ -473,6 +567,7 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
 <div class=card>{summary}</div>
 <h2>바로 실행 (건별)</h2>{acts_block}
 {done_block}
+{wt_block}
 <h2>Mole 전체 정리 (mo clean)</h2>
 <div class=card>
 <div class=plan-head><div><b class=plan-size>{pot}</b> <span class=dim>{items}개 항목 · 캐시·로그 일괄 삭제(영구)</span></div>
@@ -492,6 +587,18 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
             live.map_or(p.disk.growth.as_ref(), |l| l.trend.as_ref())
         )),
         engine = esc(&engine_label(&j.engine)),
+        wt_block = match live.and_then(|l| l.worktrees.as_deref()) {
+            None => String::new(),
+            Some(html) => format!(
+                r#"<h2>에이전트 worktree <span class=dim>(Claude Code · Codex · Cursor)</span></h2><div class=card id=wts{ready}>{body}</div>"#,
+                ready = if html.is_empty() { "" } else { " data-ready=1" },
+                body = if html.is_empty() {
+                    "<span class=dim>찾는 중… (크기 계산에 잠시 걸려요)</span>"
+                } else {
+                    html
+                },
+            ),
+        },
         summary = esc(&j.summary_ko),
         risk_block = if risks.is_empty() {
             String::new()
@@ -547,6 +654,42 @@ mod tests {
             "verdict is inside the plan section, not at the top"
         );
         assert!(html.contains("확인 필요"), "fixture has Trash → hold");
+    }
+
+    #[test]
+    fn worktree_section_splits_safe_from_held() {
+        let w = |name: &str, dirty, locked| Worktree {
+            path: format!("/u/r/.claude/worktrees/{name}").into(),
+            repo: "/u/r".into(),
+            agent: "Claude Code".into(),
+            branch: None,
+            bytes: 2_000_000_000,
+            idle_days: 9.0,
+            dirty,
+            unpushed: Some(0),
+            locked,
+        };
+        let html = worktree_section(
+            &[
+                w("a", 0, None),
+                w("b", 0, Some(Lock::Stale)),
+                w("c", 3, None),
+            ],
+            3.0,
+        );
+        assert!(html.contains("모두 삭제") && html.contains(r#"id=wt-total>4.00GB"#));
+        assert!(html.contains("끝난 세션이 남긴 잠금"));
+        assert!(html.contains("보류 1개") && html.contains("커밋 안 한 변경 3개"));
+        assert_eq!(
+            html.matches(r#"data-cmd="rmwt""#).count(),
+            2,
+            "no button on held"
+        );
+        assert_eq!(
+            done_title("worktree:/u/r/.claude/worktrees/a"),
+            "worktree 삭제 · r/a"
+        );
+        assert!(worktree_section(&[], 3.0).contains("없어요"));
     }
 
     #[test]

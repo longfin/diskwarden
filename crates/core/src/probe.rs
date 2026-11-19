@@ -180,7 +180,7 @@ impl Prober {
                 source: "brew autoremove -n",
             }),
             Probe::Dir(p) => Some(Estimate::bytes(
-                dir_size(&actions::expand(p)) as f64,
+                dir_size(actions::expand(p)) as f64,
                 "캐시 폴더 크기",
             )),
             Probe::Unknown => None,
@@ -277,7 +277,7 @@ pub fn parse_reclaimed(output: &str) -> Option<f64> {
     RECLAIMED.captures(output).map(|c| parse_size(&c[1]))
 }
 
-fn dir_size(p: &str) -> u64 {
+pub(crate) fn dir_size(p: impl AsRef<Path>) -> u64 {
     fn walk(p: &Path) -> u64 {
         let Ok(md) = std::fs::symlink_metadata(p) else {
             return 0;
@@ -289,7 +289,7 @@ fn dir_size(p: &str) -> u64 {
             rd.filter_map(Result::ok).map(|e| walk(&e.path())).sum()
         })
     }
-    walk(Path::new(p))
+    walk(p.as_ref())
 }
 
 #[cfg(test)]

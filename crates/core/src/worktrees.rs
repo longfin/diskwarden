@@ -1,0 +1,513 @@
+//! Git worktrees left behind by coding agents (Claude Code, Codex, Cursor…).
+//!
+//! Agents check out a worktree per task and often leave it when the session
+//! ends. We find them through each repository's own `git worktree list`, and
+//! offer to remove only the ones whose removal loses nothing:
+//! no uncommitted or untracked changes, every commit reachable from a remote,
+//! not locked by a live session, and untouched for a while. Removal goes through
+//! `git worktree remove` without `--force`, so git itself refuses a dirty one.
+//! Branches are left alone.
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::config::WorktreeConfig;
+use crate::util::run_with_timeout;
+
+/// `ActionDone::id` / actions.jsonl id for a removed worktree: prefix + path.
+pub const ID_PREFIX: &str = "worktree:";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Worktree {
+    pub path: PathBuf,
+    /// The main checkout that owns it (where `git worktree remove` runs).
+    pub repo: PathBuf,
+    /// "Claude Code", "Codex", "Cursor", or the matched pattern.
+    pub agent: String,
+    pub branch: Option<String>,
+    pub bytes: u64,
+    /// Days since the last git activity in this worktree (checkout, commit, add).
+    pub idle_days: f64,
+    /// Uncommitted + untracked entries (`git status --porcelain`).
+    pub dirty: usize,
+    /// Commits on HEAD not on any remote branch; None when the repo has no remote.
+    pub unpushed: Option<usize>,
+    /// `git worktree lock`, and whether whoever locked it is still running.
+    pub locked: Option<Lock>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub enum Lock {
+    /// A running process holds it (or we can't tell who locked it).
+    Held { pid: Option<u32> },
+    /// Locked by a session that has exited: removal unlocks it first.
+    Stale,
+}
+
+impl Worktree {
+    /// Why removing this one could lose something. Empty → safe to remove.
+    pub fn blockers(&self, min_idle_days: f64) -> Vec<String> {
+        let mut b = vec![];
+        if self.dirty > 0 {
+            b.push(format!("커밋 안 한 변경 {}개", self.dirty));
+        }
+        match self.unpushed {
+            None => b.push("원격 저장소 없음".into()),
+            Some(n) if n > 0 => b.push(format!("원격에 없는 커밋 {n}개")),
+            _ => {}
+        }
+        match self.locked {
+            Some(Lock::Held { pid: Some(pid) }) => {
+                b.push(format!("실행 중인 세션이 사용 중 (pid {pid})"))
+            }
+            Some(Lock::Held { pid: None }) => b.push("잠김 (git worktree lock)".into()),
+            _ => {}
+        }
+        if self.idle_days < min_idle_days {
+            b.push(format!(
+                "최근 {min_idle_days:.0}일 안에 사용됨 (작업 중일 수 있음)"
+            ));
+        }
+        b
+    }
+
+    /// "repo/name" — enough to recognise it without the full path.
+    pub fn name(&self) -> String {
+        let repo = self.repo.file_name().unwrap_or_default().to_string_lossy();
+        let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+        format!("{repo}/{name}")
+    }
+}
+
+/// One entry of `git worktree list --porcelain`.
+#[derive(Debug, PartialEq)]
+struct Listed {
+    path: PathBuf,
+    branch: Option<String>,
+    /// The lock reason ("" when locked without one).
+    locked: Option<String>,
+    prunable: bool,
+}
+
+fn parse_porcelain(text: &str) -> Vec<Listed> {
+    text.split("\n\n")
+        .filter_map(|block| {
+            let mut l = Listed {
+                path: PathBuf::new(),
+                branch: None,
+                locked: None,
+                prunable: false,
+            };
+            for line in block.lines() {
+                let (k, v) = line.split_once(' ').unwrap_or((line, ""));
+                match k {
+                    "worktree" => l.path = PathBuf::from(v),
+                    "branch" => l.branch = Some(v.trim_start_matches("refs/heads/").to_string()),
+                    "locked" => l.locked = Some(v.to_string()),
+                    "prunable" => l.prunable = true,
+                    _ => {}
+                }
+            }
+            (!l.path.as_os_str().is_empty()).then_some(l)
+        })
+        .collect()
+}
+
+/// Which agent a path belongs to, by the configured patterns.
+fn agent_of(path: &Path, patterns: &[String]) -> Option<String> {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let pat = patterns.iter().find(|p| s.contains(p.as_str()))?;
+    let lower = pat.to_lowercase();
+    Some(
+        if lower.contains("claude") {
+            "Claude Code"
+        } else if lower.contains("codex") {
+            "Codex"
+        } else if lower.contains("cursor") {
+            "Cursor"
+        } else {
+            pat.trim_matches('/')
+        }
+        .to_string(),
+    )
+}
+
+fn expand(root: &str) -> PathBuf {
+    match root.strip_prefix('~') {
+        Some(rest) => dirs::home_dir()
+            .unwrap_or_default()
+            .join(rest.trim_start_matches(['/', '\\'])),
+        None => PathBuf::from(root),
+    }
+}
+
+/// Main checkouts (a `.git` directory) under `root`, `depth` levels down.
+/// Hidden directories and build/dependency trees are skipped.
+fn repos(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if root.join(".git").is_dir() {
+        out.push(root.to_path_buf());
+    }
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in rd.filter_map(Result::ok) {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.')
+            || matches!(
+                name.as_ref(),
+                "Library" | "node_modules" | "target" | "vendor" | "Applications"
+            )
+        {
+            continue;
+        }
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            repos(&e.path(), depth - 1, out);
+        }
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(dir).args(args);
+    let o = run_with_timeout(c, Duration::from_secs(30))?;
+    if !o.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Claude Code locks its worktrees with "… (pid N start <ctime>)". The lock is
+/// live only if that pid is running *and* started then (pids get reused).
+fn lock_state(reason: &str) -> Lock {
+    let re = regex::Regex::new(r"pid (\d+) start ([^)]+)").expect("regex");
+    let Some(c) = re.captures(reason) else {
+        return Lock::Held { pid: None };
+    };
+    let Ok(pid) = c[1].parse::<u32>() else {
+        return Lock::Held { pid: None };
+    };
+    match process_start(pid) {
+        None => Lock::Stale,
+        Some(started) if same_start(&c[2], &started) => Lock::Held { pid: Some(pid) },
+        Some(_) => Lock::Stale,
+    }
+}
+
+/// `ps -o lstart=` for a pid, None if it isn't running.
+#[cfg(unix)]
+fn process_start(pid: u32) -> Option<String> {
+    let mut c = Command::new("ps");
+    c.args(["-o", "lstart=", "-p", &pid.to_string()]);
+    let o = run_with_timeout(c, Duration::from_secs(5)).ok()?;
+    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(not(unix))]
+fn process_start(pid: u32) -> Option<String> {
+    // Can't check cheaply: treat as running so the lock is respected.
+    Some(format!("unknown {pid}"))
+}
+
+/// Both are ctime-style ("Mon Nov 16 01:16:31 2026"); the lock may be written
+/// in UTC and `ps` in local time, so allow a whole time-zone offset.
+fn same_start(a: &str, b: &str) -> bool {
+    let parse = |s: &str| {
+        let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        chrono::NaiveDateTime::parse_from_str(&s, "%a %b %d %H:%M:%S %Y").ok()
+    };
+    match (parse(a), parse(b)) {
+        (Some(a), Some(b)) => {
+            let d = (a - b).num_seconds().abs();
+            d <= 14 * 3600 && d % 900 == 0
+        }
+        // Unparseable: be conservative and treat it as the same process.
+        _ => true,
+    }
+}
+
+/// Fill in state, size and idleness for one listed worktree.
+fn inspect(repo: &Path, l: &Listed, agent: String) -> Result<Worktree> {
+    let path = &l.path;
+    let dirty = git(path, &["status", "--porcelain"])?.lines().count();
+    let has_remote = !git(path, &["remote"])?.trim().is_empty();
+    let unpushed = if has_remote {
+        Some(
+            git(path, &["rev-list", "--count", "HEAD", "--not", "--remotes"])?
+                .trim()
+                .parse()
+                .unwrap_or(usize::MAX),
+        )
+    } else {
+        None
+    };
+    // The worktree's private git dir records every checkout/commit/add.
+    let gitdir = PathBuf::from(git(path, &["rev-parse", "--absolute-git-dir"])?.trim());
+    let last = ["HEAD", "index", "logs/HEAD"]
+        .iter()
+        .filter_map(|f| mtime(&gitdir.join(f)))
+        .chain(mtime(path))
+        .max()
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let idle_days = SystemTime::now()
+        .duration_since(last)
+        .unwrap_or_default()
+        .as_secs_f64()
+        / 86400.0;
+    Ok(Worktree {
+        path: path.clone(),
+        repo: repo.to_path_buf(),
+        agent,
+        branch: l.branch.clone(),
+        bytes: crate::probe::dir_size(path),
+        idle_days,
+        dirty,
+        unpushed,
+        locked: l.locked.as_deref().map(lock_state),
+    })
+}
+
+/// Every agent worktree under the configured roots, largest first.
+pub fn find(cfg: &WorktreeConfig) -> Vec<Worktree> {
+    if !cfg.enabled {
+        return vec![];
+    }
+    let mut mains = vec![];
+    for r in &cfg.roots {
+        repos(&expand(r), cfg.search_depth, &mut mains);
+    }
+    mains.sort();
+    mains.dedup();
+    let mut todo: Vec<(PathBuf, Listed, String)> = vec![];
+    for repo in mains {
+        let Ok(text) = git(&repo, &["worktree", "list", "--porcelain"]) else {
+            continue;
+        };
+        // The first entry is the main checkout itself.
+        for l in parse_porcelain(&text).into_iter().skip(1) {
+            if l.prunable || !l.path.is_dir() {
+                continue;
+            }
+            if let Some(agent) = agent_of(&l.path, &cfg.patterns)
+                && !todo.iter().any(|(_, t, _)| t.path == l.path)
+            {
+                todo.push((repo.clone(), l, agent));
+            }
+        }
+    }
+    // Sizes mean walking node_modules & co: spread over a few threads.
+    let n = todo.len().div_ceil(8).max(1);
+    let mut out: Vec<Worktree> = std::thread::scope(|s| {
+        let hs: Vec<_> = todo
+            .chunks(n)
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter_map(|(repo, l, agent)| inspect(repo, l, agent.clone()).ok())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        hs.into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    out.sort_by_key(|w| std::cmp::Reverse(w.bytes));
+    out
+}
+
+/// Re-check `wt` right now and remove it if nothing would be lost.
+/// Returns the bytes it occupied.
+pub fn remove(wt: &Worktree, min_idle_days: f64) -> Result<u64> {
+    let text = git(&wt.repo, &["worktree", "list", "--porcelain"])?;
+    let l = parse_porcelain(&text)
+        .into_iter()
+        .skip(1)
+        .find(|l| l.path == wt.path)
+        .with_context(|| {
+            format!(
+                "{} is no longer a worktree of {}",
+                wt.path.display(),
+                wt.repo.display()
+            )
+        })?;
+    let fresh = inspect(&wt.repo, &l, wt.agent.clone())?;
+    let why = fresh.blockers(min_idle_days);
+    if !why.is_empty() {
+        bail!("{}: {}", fresh.name(), why.join(", "));
+    }
+    // The session that locked it is gone; unlock rather than force.
+    if fresh.locked == Some(Lock::Stale) {
+        git(
+            &wt.repo,
+            &["worktree", "unlock", &fresh.path.to_string_lossy()],
+        )?;
+    }
+    // No --force: git refuses if anything changed since the check above.
+    git(
+        &wt.repo,
+        &["worktree", "remove", &fresh.path.to_string_lossy()],
+    )?;
+    Ok(fresh.bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn porcelain() {
+        let t = "worktree /r\nHEAD abc\nbranch refs/heads/main\n\n\
+                 worktree /r/.claude/worktrees/a\nHEAD def\ndetached\nlocked claude agent\n\n\
+                 worktree /gone\nHEAD 123\nbranch refs/heads/x\nprunable gitdir file points to non-existent location\n";
+        let l = parse_porcelain(t);
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[0].branch.as_deref(), Some("main"));
+        assert!(l[1].locked.as_deref() == Some("claude agent") && l[1].branch.is_none());
+        assert!(l[2].prunable);
+    }
+
+    #[test]
+    fn agents_by_pattern() {
+        let pats = WorktreeConfig::default().patterns;
+        let a = |p: &str| agent_of(Path::new(p), &pats);
+        assert_eq!(
+            a("/u/x/.claude/worktrees/foo").as_deref(),
+            Some("Claude Code")
+        );
+        assert_eq!(a("/u/.codex/worktrees/1a2b/x").as_deref(), Some("Codex"));
+        assert_eq!(a("/u/x-feature"), None, "a hand-made worktree is not ours");
+    }
+
+    #[test]
+    fn blockers_spell_out_what_would_be_lost() {
+        let w = Worktree {
+            path: "/r/.claude/worktrees/a".into(),
+            repo: "/r".into(),
+            agent: "Claude Code".into(),
+            branch: None,
+            bytes: 1,
+            idle_days: 10.0,
+            dirty: 0,
+            unpushed: Some(0),
+            locked: None,
+        };
+        assert!(w.blockers(3.0).is_empty());
+        assert_eq!(w.name(), "r/a");
+        let held = Worktree {
+            dirty: 2,
+            unpushed: None,
+            idle_days: 1.0,
+            ..w
+        };
+        assert_eq!(held.blockers(3.0).len(), 3);
+    }
+
+    #[test]
+    fn stale_locks() {
+        assert_eq!(lock_state("whatever"), Lock::Held { pid: None });
+        // No such process.
+        assert_eq!(
+            lock_state("claude session x (pid 4000000 start Mon Nov 16 01:16:31 2026)"),
+            Lock::Stale
+        );
+        assert!(same_start(
+            "Mon Nov 16 01:16:31 2026",
+            "Mon Nov 16 10:16:31 2026"
+        ));
+        assert!(!same_start(
+            "Mon Nov 16 01:16:31 2026",
+            "Mon Nov 16 01:16:32 2026"
+        ));
+        assert!(!same_start(
+            "Mon Nov 16 01:16:31 2026",
+            "Sat Oct 24 06:52:06 2026"
+        ));
+    }
+
+    /// End to end against real git: pushed+clean is removed, dirty is refused.
+    #[test]
+    fn removes_only_what_is_safe() {
+        if which::which("git").is_err() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let sh = |dir: &Path, args: &[&str]| {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "init.defaultBranch=main",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        let origin = tmp.path().join("origin.git");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            tmp.path(),
+            &["init", "-q", "--bare", origin.to_str().unwrap()],
+        );
+        sh(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("a"), "a").unwrap();
+        sh(&repo, &["add", "a"]);
+        sh(&repo, &["commit", "-qm", "a"]);
+        sh(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        sh(&repo, &["push", "-q", "origin", "main"]);
+        for n in ["clean", "dirty"] {
+            let p = repo.join(".claude/worktrees").join(n);
+            sh(
+                &repo,
+                &["worktree", "add", "-q", "--detach", p.to_str().unwrap()],
+            );
+        }
+        std::fs::write(repo.join(".claude/worktrees/dirty/new"), "x").unwrap();
+
+        let cfg = WorktreeConfig {
+            roots: vec![tmp.path().to_string_lossy().into()],
+            min_idle_days: 0.0,
+            ..Default::default()
+        };
+        let found = find(&cfg);
+        assert_eq!(found.len(), 2);
+        let get = |n: &str| found.iter().find(|w| w.path.ends_with(n)).unwrap();
+        assert!(get("clean").blockers(0.0).is_empty());
+        assert_eq!(get("dirty").blockers(0.0), vec!["커밋 안 한 변경 1개"]);
+
+        remove(get("clean"), 0.0).unwrap();
+        assert!(!repo.join(".claude/worktrees/clean").exists());
+        assert!(remove(get("dirty"), 0.0).is_err());
+        assert!(repo.join(".claude/worktrees/dirty/new").exists());
+    }
+}
