@@ -549,11 +549,14 @@ mod tests {
     #[test]
     fn stale_locks() {
         assert_eq!(lock_state("whatever"), Lock::Held { pid: None });
-        // No such process.
-        assert_eq!(
-            lock_state("claude session x (pid 4000000 start Mon Nov 16 01:16:31 2026)"),
-            Lock::Stale
-        );
+        // No such process: stale where we can check (unix); elsewhere a lock
+        // is always respected.
+        let gone = lock_state("claude session x (pid 4000000 start Mon Nov 16 01:16:31 2026)");
+        if cfg!(unix) {
+            assert_eq!(gone, Lock::Stale);
+        } else {
+            assert_eq!(gone, Lock::Held { pid: Some(4000000) });
+        }
         assert!(same_start(
             "Mon Nov 16 01:16:31 2026",
             "Mon Nov 16 10:16:31 2026"
