@@ -17,10 +17,12 @@ pub mod disk;
 pub mod judge;
 pub mod mole;
 pub mod notify;
+pub mod probe;
 pub mod report;
 pub mod schedule;
 pub mod util;
 pub mod warden;
+pub mod worktrees;
 
 pub use config::Config;
 pub use warden::{Proposal, Status, TickOutcome, Warden};

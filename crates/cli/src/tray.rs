@@ -25,8 +25,6 @@ enum UserEvent {
 }
 
 struct Items {
-    status: MenuItem,
-    proposal: MenuItem,
     open: MenuItem,
     scan: MenuItem,
     quit: MenuItem,
@@ -54,17 +52,12 @@ pub fn run(s: Warden) -> Result<()> {
     }
 
     let items = Items {
-        status: MenuItem::new("…", false, None),
-        proposal: MenuItem::new("…", false, None),
         open: MenuItem::new("검토 창 열기", true, None),
         scan: MenuItem::new("지금 스캔 (삭제 안 함)", true, None),
         quit: MenuItem::new("종료", true, None),
     };
     let menu = Menu::new();
     menu.append_items(&[
-        &items.status,
-        &items.proposal,
-        &PredefinedMenuItem::separator(),
         &items.open,
         &items.scan,
         &PredefinedMenuItem::separator(),
@@ -74,8 +67,9 @@ pub fn run(s: Warden) -> Result<()> {
     let busy = Arc::new(AtomicBool::new(false));
     let mut menu = Some(menu);
     let mut tray: Option<TrayIcon> = None;
-    // Don't re-announce the proposal that was already pending when we started.
-    let mut announced: Option<String> = s.pending().map(|p| p.id);
+    // Persisted, so a restart doesn't re-notify, but a proposal created while
+    // the tray was down still gets announced.
+    let mut announced: Option<String> = s.announced();
 
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::WaitUntil(Instant::now() + REFRESH);
@@ -130,6 +124,7 @@ pub fn run(s: Warden) -> Result<()> {
                 busy.store(false, Ordering::SeqCst);
                 if !id.is_empty() {
                     // The user asked for this scan: show the result right away.
+                    s.mark_announced(&id);
                     announced = Some(id.clone());
                     open_window(&id);
                 }
@@ -176,16 +171,6 @@ fn refresh(
     announced: &mut Option<String>,
 ) {
     let free = disk::usage(&disk::root()).map(|(f, _)| f).unwrap_or(0);
-    let trend = s
-        .trend()
-        .map(|g| match g.days_to_full {
-            Some(d) => format!(" · ~{d}일 후 가득 참"),
-            None => format!(" · {}GB/day", g.consumed_per_day_gb),
-        })
-        .unwrap_or_default();
-    items
-        .status
-        .set_text(format!("여유 {}{trend}", gb(free as f64)));
 
     let pending = s.pending();
     let latest = pending.clone().or_else(|| s.all().into_iter().next());
@@ -193,12 +178,19 @@ fn refresh(
     match &pending {
         Some(p) => {
             let v = diskwarden_core::warden::verdict_str(p.judgment.verdict);
-            items.proposal.set_text(format!(
-                "제안: {} 정리 가능 · {v}",
+            // The menu bar already shows free space and a dot; the menu only
+            // needs to say what opening the window gets you.
+            items.open.set_text(format!(
+                "검토 창 열기 — {} 정리 가능",
                 gb(p.digest.potential_bytes)
             ));
+            // The review window may have announced it (its own "다시 스캔").
+            if let Some(a) = s.announced() {
+                *announced = Some(a);
+            }
             if announced.as_deref() != Some(p.id.as_str()) {
                 *announced = Some(p.id.clone());
+                s.mark_announced(&p.id);
                 announce(
                     p.id.clone(),
                     gb(p.digest.potential_bytes),
@@ -207,12 +199,13 @@ fn refresh(
                 );
             }
         }
-        None => items.proposal.set_text("열린 제안 없음"),
+        None => items.open.set_text("검토 창 열기"),
     }
     if let Some(t) = tray {
         // A dot marks an open proposal next to the free-space figure.
         let mark = if pending.is_some() { "● " } else { "" };
         t.set_title(Some(format!("{mark}{:.0}G", free as f64 / 1e9)));
+        let _ = t.set_tooltip(Some(format!("diskwarden · 여유 {}", gb(free as f64))));
     }
     items.scan.set_text(if busy {
         "스캔 중…"

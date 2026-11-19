@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[a-zA-Z]").unwrap());
 static SIZE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([\d.]+)\s*(TB|GB|MB|KB|B)\b").unwrap());
+    LazyLock::new(|| Regex::new(r"([\d.]+)\s*(TB|GB|MB|KB|kB|B)\b").unwrap());
 
 pub fn strip_ansi(s: &str) -> String {
     ANSI.replace_all(s, "").into_owned()
@@ -30,7 +30,7 @@ pub fn parse_size(s: &str) -> f64 {
         "TB" => 1e12,
         "GB" => 1e9,
         "MB" => 1e6,
-        "KB" => 1e3,
+        "KB" | "kB" => 1e3, // Mole says KB, Docker says kB
         _ => 1.0,
     };
     n * unit
@@ -97,6 +97,8 @@ pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output> {
         b
     });
     let deadline = Instant::now() + timeout;
+    // Poll fast first (most commands finish in milliseconds), back off to 200ms.
+    let mut nap = Duration::from_millis(1);
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
@@ -106,7 +108,8 @@ pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output> {
             let _ = child.wait();
             bail!("{program} timed out after {}s", timeout.as_secs());
         }
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(200));
     };
     Ok(Output {
         status,

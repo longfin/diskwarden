@@ -64,6 +64,15 @@ enum Cmd {
         #[arg(default_value = "latest")]
         id: String,
     },
+    /// Git worktrees left by coding agents (Claude Code, Codex, Cursor)
+    Worktrees {
+        /// Remove every one whose removal loses nothing (asks first)
+        #[arg(long)]
+        clean: bool,
+        /// Skip the confirmation prompt
+        #[arg(long)]
+        yes: bool,
+    },
     /// Register `tick` (and the tray at login) with the OS scheduler
     Install,
     /// Remove the scheduler entries
@@ -104,7 +113,7 @@ fn main() -> Result<()> {
             for m in ms {
                 let a = m.action;
                 println!(
-                    "{:<26} [{}{}] {}\n{:<26}   $ {}\n{:<26}   근거: {}",
+                    "{:<26} [{}{}] {}\n{:<26}   $ {}\n{:<26}   {}",
                     a.id,
                     if a.risk == Risk::Safe {
                         "safe"
@@ -116,7 +125,7 @@ fn main() -> Result<()> {
                     "",
                     display(a.run),
                     "",
-                    report::evidence(&m)
+                    report::basis(&m)
                 );
             }
         }
@@ -142,6 +151,7 @@ fn main() -> Result<()> {
             let mut p = s.get(&id)?;
             s.reject(&mut p)?;
         }
+        Cmd::Worktrees { clean, yes } => worktrees(&s, clean, yes)?,
         Cmd::Install => {
             for at in schedule::install(&s.cfg, &s.state, cfg!(feature = "gui"))? {
                 println!("installed {at}");
@@ -187,11 +197,65 @@ fn run_action(s: &Warden, id: &str, yes: bool) -> Result<()> {
     if !yes && !confirm("실행할까요? [y/N] ")? {
         bail!("cancelled");
     }
-    let r = s.run_action(a, true)?;
+    // Record against the open proposal so its review window drops the item.
+    let open = s.pending().map(|p| p.id);
+    let r = s.run_action(a, true, open.as_deref())?;
     println!("\n→ exit {:?} · 확보 {}", r.exit, gb(r.freed_bytes as f64));
     if r.exit != Some(0) {
         std::process::exit(1);
     }
+    Ok(())
+}
+
+fn worktrees(s: &Warden, clean: bool, yes: bool) -> Result<()> {
+    let min = s.cfg.worktrees.min_idle_days;
+    let all = s.worktrees();
+    let (safe, held): (Vec<_>, Vec<_>) = all.iter().partition(|w| w.blockers(min).is_empty());
+    let sum = |v: &[&diskwarden_core::worktrees::Worktree]| {
+        gb(v.iter().map(|w| w.bytes as f64).fold(0.0, |a, b| a + b))
+    };
+    println!("지워도 잃을 게 없는 것 {}개 · {}", safe.len(), sum(&safe));
+    for w in &safe {
+        println!(
+            "  {:>9}  {:<11} {}",
+            gb(w.bytes as f64),
+            w.agent,
+            w.path.display()
+        );
+    }
+    println!("보류 {}개 · {}", held.len(), sum(&held));
+    for w in &held {
+        println!(
+            "  {:>9}  {:<11} {}  — {}",
+            gb(w.bytes as f64),
+            w.agent,
+            w.path.display(),
+            w.blockers(min).join(", ")
+        );
+    }
+    if !clean || safe.is_empty() {
+        if !safe.is_empty() {
+            println!(
+                "\n삭제: diskwarden worktrees --clean  (git worktree remove, 강제 옵션 없음 · 브랜치는 유지)"
+            );
+        }
+        return Ok(());
+    }
+    if !yes && !confirm(&format!("{}개를 삭제할까요? [y/N] ", safe.len()))? {
+        bail!("cancelled");
+    }
+    let open = s.pending().map(|p| p.id);
+    let mut total = 0;
+    for w in safe {
+        match s.remove_worktree(w, open.as_deref()) {
+            Ok(b) => {
+                total += b;
+                println!("  ✓ {}", w.path.display());
+            }
+            Err(e) => println!("  - 남김 {e:#}"),
+        }
+    }
+    println!("확보 {}", gb(total as f64));
     Ok(())
 }
 

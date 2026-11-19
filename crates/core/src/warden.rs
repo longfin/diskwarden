@@ -16,6 +16,7 @@ use crate::report;
 use crate::util::{
     gb, hours_since, load_json, now, parse_ts, run_with_timeout, save_json, ts, write_atomic,
 };
+use crate::worktrees::{self, Worktree};
 
 /// Result of a per-item action.
 pub struct ActionRun {
@@ -71,6 +72,30 @@ pub struct Proposal {
     pub mole_exit: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort_reason: Option<String>,
+    /// Per-item actions run against this proposal (CLI or review window).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions_done: Vec<ActionDone>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionDone {
+    pub id: String,
+    pub at: String,
+    pub exit: Option<i32>,
+    pub freed_bytes: i64,
+}
+
+impl ActionDone {
+    pub fn ok(&self) -> bool {
+        self.exit == Some(0)
+    }
+}
+
+impl Proposal {
+    /// The latest run of an action against this proposal, if any.
+    pub fn last_run(&self, action_id: &str) -> Option<&ActionDone> {
+        self.actions_done.iter().rev().find(|d| d.id == action_id)
+    }
 }
 
 pub enum TickOutcome {
@@ -113,9 +138,25 @@ impl Warden {
         self.path(id, "md")
     }
 
-    /// Per-item actions relevant to this proposal (tool installed + Mole mentions it).
-    pub fn actions_for(&self, p: &Proposal) -> Vec<actions::Match> {
+    /// Per-item actions relevant to this proposal (tool installed + Mole saw
+    /// its data), without probing. Fast; use for rendering and permission checks.
+    pub fn offered(&self, p: &Proposal) -> Vec<actions::Match> {
         actions::relevant(&p.digest, actions::tool_available)
+    }
+
+    /// Per-item actions worth offering now: the tool is installed, Mole saw
+    /// its data, and a read-only probe doesn't say there's nothing to do.
+    /// Probes run tools (`docker system df`, `brew cleanup -n`, …): seconds, not ms.
+    pub fn actions_for(&self, p: &Proposal) -> Vec<actions::Match> {
+        let prober = crate::probe::Prober::default();
+        actions::relevant(&p.digest, actions::tool_available)
+            .into_iter()
+            .map(|mut m| {
+                m.estimate = prober.estimate(&m);
+                m
+            })
+            .filter(|m| !m.estimate.is_some_and(|e| e.is_empty()))
+            .collect()
     }
 
     // ------------------------------------------------------------ tray presence
@@ -128,6 +169,18 @@ impl Warden {
         std::fs::create_dir_all(&self.state)?;
         std::fs::write(self.tray_pid_path(), std::process::id().to_string())?;
         Ok(())
+    }
+
+    /// The last proposal the user was told about (tray notification, or the
+    /// review window that created it). Persisted so restarts don't re-notify.
+    pub fn announced(&self) -> Option<String> {
+        std::fs::read_to_string(self.state.join("announced"))
+            .ok()
+            .map(|s| s.trim().to_string())
+    }
+
+    pub fn mark_announced(&self, id: &str) {
+        let _ = write_atomic(&self.state.join("announced"), id);
     }
 
     pub fn tray_running(&self) -> bool {
@@ -241,15 +294,18 @@ impl Warden {
 
     pub fn save(&self, p: &Proposal) -> Result<()> {
         save_json(&self.path(&p.id, "json"), p)?;
+        // Unprobed: saving must stay fast and side-effect free. `show` / the
+        // review window render with probes.
         write_atomic(
             &self.report_md(&p.id),
-            &report::markdown(p, &self.actions_for(p)),
+            &report::markdown(p, &self.offered(p)),
         )
     }
 
     // ------------------------------------------------------------ tick
     pub fn tick(&self, force: bool) -> Result<TickOutcome> {
         let sample = self.measure()?;
+        self.warm_worktree_sizes();
         let trend = self.trend();
         let pending = self.pending().is_some();
         let Some(reason) = disk::should_scan(
@@ -337,6 +393,7 @@ impl Warden {
             freed_bytes: None,
             mole_exit: None,
             abort_reason: None,
+            actions_done: vec![],
         };
         // Only one open proposal: a fresh scan replaces older pending ones.
         for mut old in self
@@ -412,8 +469,15 @@ impl Warden {
     }
 
     /// Run one catalog action. `attached` = inherit the terminal (CLI);
-    /// otherwise output is captured (tray), which interactive actions refuse.
-    pub fn run_action(&self, a: &Action, attached: bool) -> Result<ActionRun> {
+    /// otherwise output is captured (review window), which interactive actions
+    /// refuse. With `proposal`, the run is recorded on it so the review window
+    /// stops offering a finished item.
+    pub fn run_action(
+        &self,
+        a: &Action,
+        attached: bool,
+        proposal: Option<&str>,
+    ) -> Result<ActionRun> {
         if a.interactive && !attached {
             bail!("{} needs a terminal: run `diskwarden run {}`", a.id, a.id);
         }
@@ -426,20 +490,24 @@ impl Warden {
         ));
         let root = disk::root();
         let before = disk::usage(&root)?.0 as i64;
-        let (exit, output) = if attached {
+        // Interactive pickers need the terminal; everything else is captured so
+        // we can read what the tool says it reclaimed (and echo it in the CLI).
+        let (exit, output) = if attached && a.interactive {
             (cmd.status()?.code(), String::new())
         } else {
             let o = run_with_timeout(cmd, std::time::Duration::from_secs(1800))?;
-            (o.status.code(), mole::combined(&o))
+            let out = mole::combined(&o);
+            if attached {
+                print!("{out}");
+            }
+            (o.status.code(), out)
         };
-        let freed = disk::usage(&root)?.0 as i64 - before;
-        let record =
-            serde_json::json!({"ts": ts(now()), "id": a.id, "exit": exit, "freed_bytes": freed});
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.state.join("actions.jsonl"))?;
-        writeln!(f, "{record}")?;
+        let host_delta = disk::usage(&root)?.0 as i64 - before;
+        // Docker frees space inside its VM disk, invisible to the host delta:
+        // trust the tool's own "reclaimed" figure when it gives one.
+        let freed = crate::probe::parse_reclaimed(&output)
+            .map_or(host_delta, |r| (r as i64).max(host_delta));
+        self.record(a.id, exit, freed, proposal)?;
         self.log(&format!(
             "action {} done: exit={exit:?} freed={}",
             a.id,
@@ -450,6 +518,81 @@ impl Warden {
             freed_bytes: freed,
             output,
         })
+    }
+
+    /// Append to actions.jsonl and, if given, to the proposal's done list.
+    fn record(
+        &self,
+        id: &str,
+        exit: Option<i32>,
+        freed: i64,
+        proposal: Option<&str>,
+    ) -> Result<()> {
+        let record =
+            serde_json::json!({"ts": ts(now()), "id": id, "exit": exit, "freed_bytes": freed});
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.state.join("actions.jsonl"))?;
+        writeln!(f, "{record}")?;
+        if let Some(pid) = proposal
+            && let Ok(mut p) = self.get(pid)
+        {
+            p.actions_done.push(ActionDone {
+                id: id.to_string(),
+                at: ts(now()),
+                exit,
+                freed_bytes: freed,
+            });
+            self.save(&p)?;
+        }
+        Ok(())
+    }
+
+    fn worktree_cache(&self) -> PathBuf {
+        self.state.join("worktree-sizes.json")
+    }
+
+    /// Keep the worktree size cache fresh in the background so the review
+    /// window's search is quick. At most hourly; only changed trees are re-walked.
+    fn warm_worktree_sizes(&self) {
+        if !self.cfg.worktrees.enabled {
+            return;
+        }
+        let age = std::fs::metadata(self.worktree_cache())
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        if age.is_none_or(|a| a.as_secs() >= 3600) {
+            let n = self.worktrees().len();
+            self.log(&format!("worktree sizes refreshed ({n} found)"));
+        }
+    }
+
+    /// Agent worktrees under the configured roots (slow-ish: sizes every tree).
+    pub fn worktrees(&self) -> Vec<Worktree> {
+        worktrees::find(&self.cfg.worktrees, Some(&self.worktree_cache()))
+    }
+
+    /// Re-check and remove one agent worktree; recorded like an action
+    /// (id `worktree:<path>`).
+    pub fn remove_worktree(&self, wt: &Worktree, proposal: Option<&str>) -> Result<u64> {
+        let id = format!("{}{}", worktrees::ID_PREFIX, wt.path.display());
+        match worktrees::remove(wt, self.cfg.worktrees.min_idle_days) {
+            Ok(bytes) => {
+                self.record(&id, Some(0), bytes as i64, proposal)?;
+                self.log(&format!(
+                    "worktree removed: {} ({})",
+                    wt.path.display(),
+                    gb(bytes as f64)
+                ));
+                Ok(bytes)
+            }
+            Err(e) => {
+                self.log(&format!("worktree kept: {}: {e:#}", wt.path.display()));
+                Err(e)
+            }
+        }
     }
 
     pub fn reject(&self, p: &mut Proposal) -> Result<()> {
@@ -478,7 +621,7 @@ pub fn verdict_str(v: Verdict) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::mole::parse_dry_run;
 
@@ -494,7 +637,7 @@ mod tests {
         (dir, s)
     }
 
-    fn proposal(id: &str, created_at: String) -> Proposal {
+    pub(crate) fn proposal(id: &str, created_at: String) -> Proposal {
         let digest = parse_dry_run(include_str!("../tests/fixtures/dry_run_macos.txt")).unwrap();
         Proposal {
             id: id.into(),
@@ -513,6 +656,7 @@ mod tests {
             freed_bytes: None,
             mole_exit: None,
             abort_reason: None,
+            actions_done: vec![],
         }
     }
 
