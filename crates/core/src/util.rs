@@ -97,6 +97,8 @@ pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output> {
         b
     });
     let deadline = Instant::now() + timeout;
+    // Poll fast first (most commands finish in milliseconds), back off to 200ms.
+    let mut nap = Duration::from_millis(1);
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
@@ -106,7 +108,8 @@ pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output> {
             let _ = child.wait();
             bail!("{program} timed out after {}s", timeout.as_secs());
         }
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(200));
     };
     Ok(Output {
         status,

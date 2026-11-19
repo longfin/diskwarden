@@ -362,7 +362,7 @@ pub fn worktree_section(wts: &[Worktree], min_idle_days: f64) -> String {
     let (safe, held): (Vec<_>, Vec<_>) = wts
         .iter()
         .partition(|w| w.blockers(min_idle_days).is_empty());
-    let total = |v: &[&Worktree]| gb(v.iter().map(|w| w.bytes as f64).sum());
+    let total = |v: &[&Worktree]| gb(v.iter().map(|w| w.bytes as f64).fold(0.0, |a, b| a + b));
     let row = |w: &Worktree, button: bool| {
         let mut why = w.blockers(min_idle_days).join(" · ");
         if why.is_empty() && w.locked == Some(Lock::Stale) {

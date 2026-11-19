@@ -305,6 +305,7 @@ impl Warden {
     // ------------------------------------------------------------ tick
     pub fn tick(&self, force: bool) -> Result<TickOutcome> {
         let sample = self.measure()?;
+        self.warm_worktree_sizes();
         let trend = self.trend();
         let pending = self.pending().is_some();
         let Some(reason) = disk::should_scan(
@@ -548,9 +549,29 @@ impl Warden {
         Ok(())
     }
 
+    fn worktree_cache(&self) -> PathBuf {
+        self.state.join("worktree-sizes.json")
+    }
+
+    /// Keep the worktree size cache fresh in the background so the review
+    /// window's search is quick. At most hourly; only changed trees are re-walked.
+    fn warm_worktree_sizes(&self) {
+        if !self.cfg.worktrees.enabled {
+            return;
+        }
+        let age = std::fs::metadata(self.worktree_cache())
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        if age.is_none_or(|a| a.as_secs() >= 3600) {
+            let n = self.worktrees().len();
+            self.log(&format!("worktree sizes refreshed ({n} found)"));
+        }
+    }
+
     /// Agent worktrees under the configured roots (slow-ish: sizes every tree).
     pub fn worktrees(&self) -> Vec<Worktree> {
-        worktrees::find(&self.cfg.worktrees)
+        worktrees::find(&self.cfg.worktrees, Some(&self.worktree_cache()))
     }
 
     /// Re-check and remove one agent worktree; recorded like an action

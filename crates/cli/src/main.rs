@@ -211,8 +211,9 @@ fn worktrees(s: &Warden, clean: bool, yes: bool) -> Result<()> {
     let min = s.cfg.worktrees.min_idle_days;
     let all = s.worktrees();
     let (safe, held): (Vec<_>, Vec<_>) = all.iter().partition(|w| w.blockers(min).is_empty());
-    let sum =
-        |v: &[&diskwarden_core::worktrees::Worktree]| gb(v.iter().map(|w| w.bytes as f64).sum());
+    let sum = |v: &[&diskwarden_core::worktrees::Worktree]| {
+        gb(v.iter().map(|w| w.bytes as f64).fold(0.0, |a, b| a + b))
+    };
     println!("지워도 잃을 게 없는 것 {}개 · {}", safe.len(), sum(&safe));
     for w in &safe {
         println!(

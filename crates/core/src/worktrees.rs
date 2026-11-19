@@ -7,8 +7,10 @@
 //! not locked by a live session, and untouched for a while. Removal goes through
 //! `git worktree remove` without `--force`, so git itself refuses a dirty one.
 //! Branches are left alone.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -241,8 +243,91 @@ fn same_start(a: &str, b: &str) -> bool {
     }
 }
 
+/// Sizes from earlier searches. Walking node_modules is most of a search's
+/// time, and an idle worktree's size doesn't change: reuse it while its last
+/// activity stamp is the same and the measurement is under a week old.
+#[derive(Default)]
+struct Sizes {
+    file: Option<PathBuf>,
+    map: Mutex<HashMap<String, Measured>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct Measured {
+    /// Last-activity time (unix secs) when measured.
+    stamp: u64,
+    measured_at: u64,
+    bytes: u64,
+}
+
+const SIZE_TTL_SECS: u64 = 7 * 86400;
+
+fn unix(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl Sizes {
+    fn load(file: Option<&Path>) -> Self {
+        let map = file
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        Self {
+            file: file.map(Path::to_path_buf),
+            map: Mutex::new(map),
+        }
+    }
+
+    fn get(&self, path: &Path, last: SystemTime) -> u64 {
+        let key = path.to_string_lossy().into_owned();
+        let (stamp, now) = (unix(last), unix(SystemTime::now()));
+        if let Ok(m) = self.map.lock()
+            && let Some(c) = m.get(&key)
+            && c.stamp == stamp
+            && now.saturating_sub(c.measured_at) < SIZE_TTL_SECS
+        {
+            return c.bytes;
+        }
+        let bytes = crate::probe::dir_size(path);
+        if let Ok(mut m) = self.map.lock() {
+            m.insert(
+                key,
+                Measured {
+                    stamp,
+                    measured_at: now,
+                    bytes,
+                },
+            );
+        }
+        bytes
+    }
+
+    /// Keep only what this search saw, so removed worktrees drop out.
+    fn save(self, seen: &[Worktree]) {
+        let Some(file) = self.file else { return };
+        let mut map = self.map.into_inner().unwrap_or_default();
+        map.retain(|k, _| seen.iter().any(|w| w.path.to_string_lossy() == *k));
+        if let Ok(text) = serde_json::to_string(&map) {
+            let _ = crate::util::write_atomic(&file, &text);
+        }
+    }
+}
+
+/// A linked worktree's private git dir, from its `.git` file ("gitdir: …"),
+/// without spawning git.
+fn git_dir(worktree: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(worktree.join(".git")).ok()?;
+    let dir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    Some(if dir.is_absolute() {
+        dir
+    } else {
+        worktree.join(dir)
+    })
+}
+
 /// Fill in state, size and idleness for one listed worktree.
-fn inspect(repo: &Path, l: &Listed, agent: String) -> Result<Worktree> {
+fn inspect(repo: &Path, l: &Listed, agent: String, sizes: &Sizes) -> Result<Worktree> {
     let path = &l.path;
     let dirty = git(path, &["status", "--porcelain"])?.lines().count();
     let has_remote = !git(path, &["remote"])?.trim().is_empty();
@@ -257,7 +342,10 @@ fn inspect(repo: &Path, l: &Listed, agent: String) -> Result<Worktree> {
         None
     };
     // The worktree's private git dir records every checkout/commit/add.
-    let gitdir = PathBuf::from(git(path, &["rev-parse", "--absolute-git-dir"])?.trim());
+    let gitdir = match git_dir(path) {
+        Some(d) => d,
+        None => PathBuf::from(git(path, &["rev-parse", "--absolute-git-dir"])?.trim()),
+    };
     let last = ["HEAD", "index", "logs/HEAD"]
         .iter()
         .filter_map(|f| mtime(&gitdir.join(f)))
@@ -274,7 +362,7 @@ fn inspect(repo: &Path, l: &Listed, agent: String) -> Result<Worktree> {
         repo: repo.to_path_buf(),
         agent,
         branch: l.branch.clone(),
-        bytes: crate::probe::dir_size(path),
+        bytes: sizes.get(path, last),
         idle_days,
         dirty,
         unpushed,
@@ -283,7 +371,8 @@ fn inspect(repo: &Path, l: &Listed, agent: String) -> Result<Worktree> {
 }
 
 /// Every agent worktree under the configured roots, largest first.
-pub fn find(cfg: &WorktreeConfig) -> Vec<Worktree> {
+/// `size_cache` (a JSON file) makes repeat searches skip re-measuring idle trees.
+pub fn find(cfg: &WorktreeConfig, size_cache: Option<&Path>) -> Vec<Worktree> {
     if !cfg.enabled {
         return vec![];
     }
@@ -293,13 +382,16 @@ pub fn find(cfg: &WorktreeConfig) -> Vec<Worktree> {
     }
     mains.sort();
     mains.dedup();
+    // One `git worktree list` per repo: independent, so run them side by side.
+    let listed = par_map(&mains, |repo| {
+        git(repo, &["worktree", "list", "--porcelain"])
+            .map(|t| parse_porcelain(&t))
+            .unwrap_or_default()
+    });
     let mut todo: Vec<(PathBuf, Listed, String)> = vec![];
-    for repo in mains {
-        let Ok(text) = git(&repo, &["worktree", "list", "--porcelain"]) else {
-            continue;
-        };
+    for (repo, list) in mains.iter().zip(listed) {
         // The first entry is the main checkout itself.
-        for l in parse_porcelain(&text).into_iter().skip(1) {
+        for l in list.into_iter().skip(1) {
             if l.prunable || !l.path.is_dir() {
                 continue;
             }
@@ -310,26 +402,51 @@ pub fn find(cfg: &WorktreeConfig) -> Vec<Worktree> {
             }
         }
     }
-    // Sizes mean walking node_modules & co: spread over a few threads.
-    let n = todo.len().div_ceil(8).max(1);
-    let mut out: Vec<Worktree> = std::thread::scope(|s| {
-        let hs: Vec<_> = todo
-            .chunks(n)
-            .map(|chunk| {
-                s.spawn(move || {
-                    chunk
-                        .iter()
-                        .filter_map(|(repo, l, agent)| inspect(repo, l, agent.clone()).ok())
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        hs.into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
+    // git checks + walking node_modules & co for the size.
+    let sizes = Sizes::load(size_cache);
+    let mut out: Vec<Worktree> = par_map(&todo, |(repo, l, agent)| {
+        inspect(repo, l, agent.clone(), &sizes).ok()
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    sizes.save(&out);
     out.sort_by_key(|w| std::cmp::Reverse(w.bytes));
     out
+}
+
+/// `f` over `items` on a pool of threads pulling from a shared index, so one
+/// slow item (a huge node_modules) doesn't hold up a whole fixed chunk.
+/// Results keep the input order.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    // Past ~8 walkers the kernel's vnode locks make it slower, not faster
+    // (measured: 8 threads 12s, 16-32 threads 16-17s on a 16-core Mac).
+    let threads = std::thread::available_parallelism()
+        .map_or(8, |n| n.get())
+        .clamp(4, 8)
+        .min(items.len().max(1));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let r = f(item);
+                    if let Ok(mut slot) = slots[i].lock() {
+                        *slot = Some(r);
+                    }
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .filter_map(|m| m.into_inner().ok().flatten())
+        .collect()
 }
 
 /// Re-check `wt` right now and remove it if nothing would be lost.
@@ -347,7 +464,7 @@ pub fn remove(wt: &Worktree, min_idle_days: f64) -> Result<u64> {
                 wt.repo.display()
             )
         })?;
-    let fresh = inspect(&wt.repo, &l, wt.agent.clone())?;
+    let fresh = inspect(&wt.repo, &l, wt.agent.clone(), &Sizes::default())?;
     let why = fresh.blockers(min_idle_days);
     if !why.is_empty() {
         bail!("{}: {}", fresh.name(), why.join(", "));
@@ -417,6 +534,16 @@ mod tests {
             ..w
         };
         assert_eq!(held.blockers(3.0).len(), 3);
+    }
+
+    #[test]
+    fn par_map_keeps_order() {
+        let v: Vec<u64> = (0..100).collect();
+        assert_eq!(
+            par_map(&v, |x| x * 2),
+            v.iter().map(|x| x * 2).collect::<Vec<_>>()
+        );
+        assert!(par_map(&Vec::<u8>::new(), |x| *x).is_empty());
     }
 
     #[test]
@@ -499,7 +626,19 @@ mod tests {
             min_idle_days: 0.0,
             ..Default::default()
         };
-        let found = find(&cfg);
+        let cache = tmp.path().join("sizes.json");
+        let found = find(&cfg, Some(&cache));
+        assert!(cache.exists());
+        let key = |v: &[Worktree]| {
+            v.iter()
+                .map(|w| (w.path.clone(), w.bytes))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            key(&find(&cfg, Some(&cache))),
+            key(&found),
+            "cached sizes agree"
+        );
         assert_eq!(found.len(), 2);
         let get = |n: &str| found.iter().find(|w| w.path.ends_with(n)).unwrap();
         assert!(get("clean").blockers(0.0).is_empty());
