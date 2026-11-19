@@ -229,6 +229,10 @@ fn announce(id: String, size: String, verdict: String, enabled: bool) {
     });
 }
 
+/// CFBundleIdentifier in packaging/macos/Info.plist.
+#[cfg(target_os = "macos")]
+const BUNDLE_ID: &str = "dev.diskwarden";
+
 /// Returns true if the user clicked the notification (or its button).
 #[cfg(target_os = "macos")]
 fn clickable_notification(title: &str, body: &str) -> bool {
@@ -238,9 +242,12 @@ fn clickable_notification(title: &str, body: &str) -> bool {
     };
     use std::sync::Once;
     static INIT: Once = Once::new();
-    // No app bundle yet: borrow Terminal's identity so macOS accepts the notification.
+    // Inside diskwarden.app we post as ourselves; a bare binary has no bundle
+    // identity, so borrow Terminal's or macOS drops the notification.
     INIT.call_once(|| {
-        let _ = set_application(&get_bundle_identifier_or_default("Terminal"));
+        if !(crate::in_app_bundle() && set_application(BUNDLE_ID).is_ok()) {
+            let _ = set_application(&get_bundle_identifier_or_default("Terminal"));
+        }
     });
     let mut n = Notification::new();
     n.main_button(MainButton::SingleAction("열기"))

@@ -19,8 +19,10 @@ mod ui;
     about = "Resident disk-hygiene agent on top of Mole"
 )]
 struct Cli {
+    /// Without one: inside diskwarden.app, start the tray (or open the review
+    /// window if the tray is already running); otherwise print help.
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -91,7 +93,10 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let s = Warden::from_env()?;
-    match cli.cmd {
+    let Some(cmd) = cli.cmd else {
+        return launched_without_command(s);
+    };
+    match cmd {
         Cmd::Tick { force } => match s.tick(force)? {
             TickOutcome::Quiet => {}
             TickOutcome::Proposed(p) => print!("{}", report::markdown(&p, &s.actions_for(&p))),
@@ -167,6 +172,32 @@ fn main() -> Result<()> {
         Cmd::Ui { id } => ui::run(s, &id)?,
     }
     Ok(())
+}
+
+/// Double-clicking diskwarden.app (or `open -a diskwarden`) runs the binary
+/// with no arguments.
+fn launched_without_command(s: Warden) -> Result<()> {
+    #[cfg(feature = "gui")]
+    if in_app_bundle() {
+        if !s.tray_running() {
+            return tray::run(s);
+        }
+        // Already in the menu bar: show what it has instead.
+        return match s.pending().or_else(|| s.all().into_iter().next()) {
+            Some(p) => ui::run(s, &p.id),
+            None => Ok(()),
+        };
+    }
+    let _ = s;
+    use clap::CommandFactory;
+    Cli::command().print_help()?;
+    Ok(())
+}
+
+/// Running from `diskwarden.app/Contents/MacOS/`.
+#[cfg(feature = "gui")]
+fn in_app_bundle() -> bool {
+    std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
 }
 
 fn run_action(s: &Warden, id: &str, yes: bool) -> Result<()> {
