@@ -17,6 +17,8 @@ pub struct Live {
     pub worktrees: Option<String>,
     /// The Trash is empty now, so a scan-time "would empty Trash" risk is moot.
     pub trash_empty: bool,
+    /// macOS Full Disk Access for this app; Some(false) shows how to grant it.
+    pub full_disk_access: Option<bool>,
 }
 
 /// A scan-time risk that no longer applies, judged against the disk now.
@@ -248,6 +250,7 @@ summary{display:grid;grid-template-columns:1fr 2fr auto auto;gap:10px;align-item
 .bar{height:7px;background:var(--line);border-radius:4px;overflow:hidden} .bar i{display:block;height:100%;background:var(--accent)}
 .num{font-variant-numeric:tabular-nums}
 ul{padding-left:18px;margin:6px 0} li{margin:5px 0}
+.fda{border-color:var(--warn)} .fda button{margin-left:6px}
 .risk.resolved{opacity:.6} .risk.resolved b{color:var(--accent)} .risk.high b{color:var(--bad)} .risk.medium b{color:var(--warn)} .risk.low b{color:var(--dim)}
 code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:12px}
 .head{display:flex;justify-content:space-between;align-items:start;gap:12px}
@@ -323,6 +326,7 @@ __ms.wts=html=>{ const box=$('#wts'); if(!box) return; box.innerHTML=html;
 { const w=$('#wts'); if(w&&w.dataset.ready) __ms.wts(w.innerHTML); } // already found: bind its buttons
 // rmwt-all reports each removal as [path, freed].
 __ms.removed=list=>list.forEach(([p,freed])=>{ const row=$$('#wt-safe .act').find(r=>r.dataset.id===p); if(row) finish(row,freed); });
+$$('[data-cmd=open-fda]').forEach(b=>b.onclick=()=>send('open-fda','',(ok,t)=>toast(t)));
 const rescan=$('#rescan'); if(rescan) rescan.onclick=()=>{ rescan.textContent='스캔 중… (몇 분 걸려요)'; send('rescan','',(ok,t)=>{ rescan.textContent='다시 스캔'; toast(t); }); };
 const ack=$('#ack'), approve=$('#approve');
 if(ack&&approve){ approve.dataset.locked='1'; approve.disabled=true; ack.onchange=()=>{ approve.disabled=!ack.checked; approve.dataset.locked=ack.checked?'':'1'; }; }
@@ -600,7 +604,7 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
 <div class=head><div><h1>디스크 정리</h1><div class=dim>{id} · {created} · 트리거: {reason} · Mole {mv}</div></div>
 <button id=rescan data-cmd=rescan title="mo clean --dry-run 을 다시 돌립니다 (삭제 안 함)">다시 스캔</button></div>
 <div class=kpis><div><span class=dim>여유 공간 (지금)</span><b id=free>{free}</b><span class=dim>스캔 시 {free_scan} · {trend}</span></div></div>
-<div class=card>{summary}</div>
+{fda}<div class=card>{summary}</div>
 <h2>바로 실행 (건별)</h2>{acts_block}
 {done_block}
 {wt_block}
@@ -636,6 +640,11 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
             ),
         },
         summary = esc(&j.summary_ko),
+        fda = if live.and_then(|l| l.full_disk_access) == Some(false) {
+            r#"<div class="card fda"><b>전체 디스크 접근 권한이 없어요.</b> 그래서 스캔할 때마다 macOS가 “다른 앱의 데이터에 접근” 허용 창을 띄울 수 있어요. 시스템 설정 › 개인정보 보호 및 보안 › <b>전체 디스크 접근 권한</b>에서 diskwarden을 켜 주세요. <button data-cmd=open-fda>설정 열기</button></div>"#
+        } else {
+            ""
+        },
         risk_block = if risks.is_empty() {
             String::new()
         } else {
@@ -690,6 +699,7 @@ mod tests {
             trend: None,
             worktrees: None,
             trash_empty,
+            full_disk_access: Some(false),
         };
         let full = page(&p, &[], Some(&live(false)));
         assert!(full.contains(r#"id="ack""#) && full.contains("확인 필요"));
@@ -698,6 +708,10 @@ mod tests {
         assert!(
             !empty.contains(r#"id="ack""#),
             "no ack box once the only high risk is gone"
+        );
+        assert!(
+            empty.contains("data-cmd=open-fda"),
+            "no FDA → says how to grant it"
         );
     }
 

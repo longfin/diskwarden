@@ -169,6 +169,7 @@ fn render(s: &Warden, pid: &str, found: &Found) -> Result<String> {
             trend: s.trend(),
             worktrees,
             trash_empty: diskwarden_core::probe::trash_empty(),
+            full_disk_access: diskwarden_core::probe::full_disk_access(),
         });
     Ok(report::page(&p, &s.offered(&p), live.as_ref()))
 }
@@ -345,6 +346,16 @@ fn handle(
                         freed: None,
                         reload: true,
                     });
+                }
+                "open-fda" => {
+                    std::process::Command::new("open")
+                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                        .status()?;
+                    reply(
+                        true,
+                        "목록에 없으면 + 로 ~/Applications/diskwarden.app 을 추가하세요".into(),
+                        None,
+                    );
                 }
                 "rescan" => {
                     let text = match s.tick(true)? {
