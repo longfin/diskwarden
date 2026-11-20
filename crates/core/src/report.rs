@@ -238,6 +238,11 @@ h1{font-size:19px;margin:0 0 2px} h2{font-size:12px;margin:26px 0 8px;color:var(
 button[data-cmd=preview].on{border-color:var(--dim);background:var(--code)}
 .act pre{margin:0;max-height:220px;overflow:auto;background:var(--code);padding:8px;border-radius:6px;font-size:12px;white-space:pre-wrap}
 .badge{font-size:11px;padding:1px 6px;border-radius:9px;border:1px solid currentColor;margin-left:6px;font-weight:500}
+.sugg{list-style:none;margin:0;padding:0}
+.sg{display:grid;grid-template-columns:6.2em 1fr;gap:14px;padding:12px 0;border-top:1px solid var(--line)} .sg:first-child{border-top:0;padding-top:2px}
+.sg-size{font-size:20px;font-weight:700;line-height:1.25;color:var(--accent);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.sg-size.none{font-size:13px;font-weight:500;color:var(--dim);padding-top:4px}
+@media (max-width:480px){.sg{grid-template-columns:1fr;gap:2px}.sg-size{text-align:left}}
 .est{font-size:12.5px;font-weight:600;margin-left:8px;color:var(--accent);font-variant-numeric:tabular-nums}
 .badge.safe{color:var(--accent)} .badge.caution{color:var(--warn)}
 button{font:inherit;font-size:13px;padding:5px 11px;border-radius:7px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;white-space:nowrap}
@@ -578,13 +583,20 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
             )
         })
         .collect();
-    let sugg: String = j
-        .manual_suggestions
+    // Biggest first, size up front: the number is what decides whether it's
+    // worth the manual work.
+    let mut by_size: Vec<_> = j.manual_suggestions.iter().collect();
+    by_size.sort_by(|a, b| b.est_gb.unwrap_or(0.0).total_cmp(&a.est_gb.unwrap_or(0.0)));
+    let sugg: String = by_size
         .iter()
         .map(|s| {
-            let est = s.est_gb.map(|g| format!(" · {g}GB")).unwrap_or_default();
+            let size = match s.est_gb {
+                Some(g) if g >= 0.01 => format!("<span class=sg-size>{}</span>", gb(g * 1e9)),
+                Some(_) => "<span class=\"sg-size none\">소량</span>".into(),
+                None => "<span class=\"sg-size none\">—</span>".into(),
+            };
             format!(
-                "<li><b>{}</b><span class=dim>{est}</span><div>{}</div><div class=dim>{}</div></li>",
+                "<li class=sg>{size}<div><b>{}</b><div>{}</div><div class=dim>{}</div></div></li>",
                 esc(&s.title),
                 inline(&s.how),
                 esc(&s.why)
@@ -654,7 +666,7 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
             String::new()
         } else {
             format!(
-                "<h2>참고 <span class=dim>(LLM 제안, 자동 실행 안 함)</span></h2><div class=card><ul>{sugg}</ul></div>"
+                "<h2>참고 <span class=dim>(LLM 제안, 자동 실행 안 함)</span></h2><div class=card><ul class=sugg>{sugg}</ul></div>"
             )
         },
     )
