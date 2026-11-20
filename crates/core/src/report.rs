@@ -315,6 +315,9 @@ __ms.wts=html=>{ const box=$('#wts'); if(!box) return; box.innerHTML=html;
   $$('#wt-safe .act').forEach(row=>{ const b=$('button[data-cmd=rmwt]',row), label=b.textContent;
     b.onclick=()=>arm(b,label,()=>{ b.textContent='삭제 중…'; send('rmwt',row.dataset.id,(ok,t,freed)=>{ b.textContent=label;
       if(!ok){ toast(t); return; } toast(`삭제 · ${freed} 확보`); finish(row,freed); }); }); });
+  $$('.wt-held .act').forEach(row=>{ const b=$('button[data-cmd=rmwt-anyway]',row); if(!b) return; const label=b.textContent;
+    b.onclick=()=>arm(b,label,()=>{ b.textContent='삭제 중…'; send('rmwt-anyway',row.dataset.id,(ok,t,freed)=>{ b.textContent=label;
+      toast(t); if(ok) finish(row,freed); }); }); });
   const all=$('#rmwt-all'); if(all){ const label=all.textContent; all.onclick=()=>arm(all,label,()=>{ all.textContent='삭제 중…';
     send('rmwt-all','',(ok,t)=>{ all.textContent=label; toast(t); }); }); } };
 { const w=$('#wts'); if(w&&w.dataset.ready) __ms.wts(w.innerHTML); } // already found: bind its buttons
@@ -387,8 +390,10 @@ pub fn worktree_section(wts: &[Worktree], min_idle_days: f64) -> String {
             agent = esc(&w.agent),
             btn = if button {
                 r#"<button data-cmd="rmwt">삭제</button>"#
-            } else {
+            } else if w.in_use() {
                 ""
+            } else {
+                r#"<button data-cmd="rmwt-anyway">그래도 삭제</button>"#
             },
             why = esc(&why),
             sep = if why.is_empty() { "" } else { " · " },
@@ -410,14 +415,14 @@ pub fn worktree_section(wts: &[Worktree], min_idle_days: f64) -> String {
         String::new()
     } else {
         format!(
-            r#"<details class=wt-held><summary>보류 {}개 · {} <span class=dim>— 작업이 남아 있을 수 있어 건드리지 않아요</span></summary>{}</details>"#,
+            r#"<details class=wt-held><summary>보류 {}개 · {} <span class=dim>— 작업이 남아 있을 수 있어 자동으로는 건드리지 않아요</span></summary>{}</details>"#,
             held.len(),
             total(&held),
             held.iter().map(|w| row(w, false)).collect::<String>()
         )
     };
     format!(
-        r#"{head}<div id=wt-safe>{safe_rows}</div>{held_block}<div class=dim style="margin-top:8px">삭제는 <code>git worktree remove</code>(강제 옵션 없음)로, 누르는 순간 다시 확인한 뒤 실행해요. 브랜치는 지우지 않습니다.</div>"#
+        r#"{head}<div id=wt-safe>{safe_rows}</div>{held_block}<div class=dim style="margin-top:8px">삭제는 누르는 순간 다시 확인한 뒤 <code>git worktree remove</code>로 해요. 브랜치는 지우지 않습니다. 보류 항목의 <b>그래도 삭제</b>는 커밋 안 한 변경을 저장소의 <code>git stash</code>에, 어느 브랜치에도 없는 커밋은 <code>diskwarden/…</code> 브랜치에 남긴 뒤 지워요. 실행 중인 세션이 쓰는 건 지울 수 없어요.</div>"#
     )
 }
 

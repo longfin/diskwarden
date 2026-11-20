@@ -261,6 +261,30 @@ fn handle(
                         }
                     }
                 }
+                "rmwt-anyway" => {
+                    let wt = take_found(&found, |w| w.path.to_string_lossy() == id)
+                        .into_iter()
+                        .next()
+                        .context("not in the list this window found")?;
+                    match s.remove_worktree_anyway(&wt, Some(&pid)) {
+                        Ok((b, kept)) => {
+                            let kept = if kept.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · 보관: {}", kept.join(", "))
+                            };
+                            reply(
+                                true,
+                                format!("삭제: {}{kept}", wt.name()),
+                                Some(gb(b as f64)),
+                            )
+                        }
+                        Err(e) => {
+                            put_back(&found, vec![wt]);
+                            reply(false, format!("삭제 안 함 — {e:#}"), None);
+                        }
+                    }
+                }
                 "rmwt-all" => {
                     let min = s.cfg.worktrees.min_idle_days;
                     let todo = take_found(&found, |w| w.blockers(min).is_empty());
