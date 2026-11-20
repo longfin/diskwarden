@@ -14,6 +14,9 @@ cd "$(dirname "$0")/.."
 install=false
 [[ "${1:-}" == --install ]] && install=true
 
+# rustup installs here; a non-login shell may not have it on PATH.
+command -v cargo >/dev/null || export PATH="$HOME/.cargo/bin:$PATH"
+
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cargo build --release --locked -p diskwarden
 
