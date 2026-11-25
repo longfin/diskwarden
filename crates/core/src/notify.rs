@@ -2,7 +2,35 @@
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 
+use std::sync::OnceLock;
+
+/// Posts a notification; `open` is the proposal a click should show.
+pub type Handler = fn(title: &str, body: &str, open: Option<&str>);
+
+static HANDLER: OnceLock<Handler> = OnceLock::new();
+
+/// Let a GUI build post clickable notifications instead. Without one, macOS
+/// falls back to `osascript`, whose notifications open Script Editor on click.
+pub fn set_handler(h: Handler) {
+    let _ = HANDLER.set(h);
+}
+
 pub fn notify(title: &str, body: &str) {
+    notify_open(title, body, None);
+}
+
+/// Like [`notify`], but a click opens proposal `open` (when a handler is set).
+pub fn notify_open(title: &str, body: &str, open: Option<&str>) {
+    match HANDLER.get() {
+        Some(h) => h(title, body, open),
+        None => {
+            let _ = imp(title, body);
+        }
+    }
+}
+
+/// The plain, unclickable notification (what handlers fall back to).
+pub fn plain(title: &str, body: &str) {
     let _ = imp(title, body);
 }
 

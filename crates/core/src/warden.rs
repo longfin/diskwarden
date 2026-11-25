@@ -350,15 +350,14 @@ impl Warden {
         }
         // A running tray picks the proposal up and posts a clickable notification
         // that opens the review window; otherwise fall back to a plain one.
-        if !self.tray_running() {
-            self.notify(
-                &format!(
-                    "diskwarden: {} 정리 가능 ({})",
-                    gb(p.digest.potential_bytes),
-                    verdict_str(j.verdict)
-                ),
-                "`diskwarden ui` 로 검토하세요",
+        if !self.tray_running() && self.cfg.notify {
+            crate::notify::notify_open(
+                &format!("{} 정리할 수 있어요", gb(p.digest.potential_bytes)),
+                &format!("판단: {} · 눌러서 검토", verdict_str(j.verdict)),
+                Some(&p.id),
             );
+            // Told already: a tray started later shouldn't announce it again.
+            self.mark_announced(&p.id);
         }
         Ok(TickOutcome::Proposed(p))
     }
