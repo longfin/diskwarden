@@ -319,6 +319,9 @@ if(ack&&approve){ approve.dataset.locked='1'; approve.disabled=true; ack.onchang
 if(approve){ const label=approve.textContent; approve.onclick=()=>arm(approve,label,()=>{ approve.textContent='재검증 후 실행 중…'; send('approve','',(ok,t)=>{ approve.textContent=label; toast(t); }); }); }
 const reject=$('#reject'); if(reject) reject.onclick=()=>send('reject','',(ok,t)=>toast(t));
 // After approve/reject the window reloads this page from Rust with the new status.
+// Every load (first open, or a reload after rescan/approve/reject) asks for the
+// estimates itself, once `__ms` exists: a push from Rust can beat the page.
+if($('#acts .act')) window.ipc.postMessage(JSON.stringify({req:0,cmd:'probe',id:''}));
 "#;
 
 /// An action already run successfully against this proposal: no longer offered.
