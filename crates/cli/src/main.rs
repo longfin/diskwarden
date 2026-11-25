@@ -86,10 +86,25 @@ enum Cmd {
         #[arg(default_value = "latest")]
         id: String,
     },
+    /// Post a clickable notification and wait for the click (spawned by
+    /// other commands; see `post_clickable`)
+    #[cfg(all(feature = "gui", target_os = "macos"))]
+    #[command(hide = true)]
+    Notify {
+        title: String,
+        body: String,
+        /// Proposal to open on click (default: the pending or latest one)
+        #[arg(long)]
+        open: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(all(feature = "gui", target_os = "macos"))]
+    if !matches!(cli.cmd, Cmd::Notify { .. }) {
+        diskwarden_core::notify::set_handler(post_clickable);
+    }
     let s = Warden::from_env()?;
     match cli.cmd {
         Cmd::Tick { force } => match s.tick(force)? {
@@ -165,8 +180,44 @@ fn main() -> Result<()> {
         Cmd::Tray => tray::run(s)?,
         #[cfg(feature = "gui")]
         Cmd::Ui { id } => ui::run(s, &id)?,
+        #[cfg(all(feature = "gui", target_os = "macos"))]
+        Cmd::Notify { title, body, open } => {
+            if tray::wait_for_click(&title, &body) {
+                let id = open.or_else(|| {
+                    s.pending()
+                        .or_else(|| s.all().into_iter().next())
+                        .map(|p| p.id)
+                });
+                if let Some(id) = id {
+                    ui::run(s, &id)?;
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// Notification handler: `osascript` notifications open Script Editor when
+/// clicked, so post ours from a detached `diskwarden notify`, which waits for
+/// the click (the caller, e.g. a scheduled `tick`, must not) and then opens
+/// the review window.
+#[cfg(all(feature = "gui", target_os = "macos"))]
+fn post_clickable(title: &str, body: &str, open: Option<&str>) {
+    use std::process::{Command, Stdio};
+    let spawned = std::env::current_exe().and_then(|exe| {
+        let mut c = Command::new(exe);
+        c.args(["notify", title, body]);
+        if let Some(id) = open {
+            c.args(["--open", id]);
+        }
+        c.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    });
+    if spawned.is_err() {
+        diskwarden_core::notify::plain(title, body);
+    }
 }
 
 fn run_action(s: &Warden, id: &str, yes: bool) -> Result<()> {

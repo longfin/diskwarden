@@ -151,6 +151,19 @@ fn scan(proxy: &EventLoopProxy<UserEvent>) {
     });
 }
 
+/// Post a clickable notification; true once clicked. Gives up after a day so
+/// an ignored one doesn't keep a `diskwarden notify` process around forever.
+#[cfg(target_os = "macos")]
+pub(crate) fn wait_for_click(title: &str, body: &str) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (title, body) = (title.to_string(), body.to_string());
+    thread::spawn(move || {
+        let _ = tx.send(clickable_notification(&title, &body));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(24 * 3600))
+        .unwrap_or(false)
+}
+
 /// Open the review window in its own process.
 fn open_window(id: &str) {
     match std::env::current_exe() {
@@ -250,7 +263,7 @@ fn clickable_notification(title: &str, body: &str) -> bool {
         Ok(_) => false,
         Err(e) => {
             eprintln!("notification: {e}");
-            diskwarden_core::notify::notify(title, body);
+            diskwarden_core::notify::plain(title, body);
             false
         }
     }
@@ -259,7 +272,7 @@ fn clickable_notification(title: &str, body: &str) -> bool {
 #[cfg(not(target_os = "macos"))]
 fn clickable_notification(title: &str, body: &str) -> bool {
     // TODO: click actions via notify-rust (Linux) / WinRT toast activation (Windows).
-    diskwarden_core::notify::notify(title, body);
+    diskwarden_core::notify::plain(title, body);
     false
 }
 
