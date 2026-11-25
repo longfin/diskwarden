@@ -40,11 +40,21 @@ enum Ev {
     Worktrees(String),
     /// Worktrees removed by "모두 삭제": (path, freed).
     Removed(Vec<(String, String)>),
+    /// Another `diskwarden ui <id>` was started: show that proposal here.
+    Raise(String),
 }
 
 pub fn run(s: Warden, id: &str) -> Result<()> {
     let s = Arc::new(s);
     let pid: Shown = Arc::new(Mutex::new(s.get(id)?.id));
+    // One review window: a second launch (tray menu, notification click,
+    // double-clicking the app) hands its proposal to the open one and exits.
+    let raise = s.state.join("ui.raise");
+    let Ok(window_lock) = s.try_lock("review-window", "검토 창") else {
+        std::fs::write(&raise, shown(&pid))?;
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(&raise); // left by a window that closed first
     let found: Found = Arc::new(Mutex::new(None));
     let event_loop = EventLoopBuilder::<Ev>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -58,6 +68,18 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
     window.set_focus();
 
     let probe_proxy = proxy.clone();
+    {
+        let proxy = proxy.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_millis(300));
+                if let Ok(id) = std::fs::read_to_string(&raise) {
+                    let _ = std::fs::remove_file(&raise);
+                    let _ = proxy.send_event(Ev::Raise(id));
+                }
+            }
+        });
+    }
     let ipc = {
         let (s, pid, found) = (s.clone(), pid.clone(), found.clone());
         move |req: wry::http::Request<String>| handle(&s, &pid, &found, req.body(), &proxy)
@@ -89,6 +111,7 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
 
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
+        let _held = &window_lock; // until the window's process exits
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -120,6 +143,18 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
             }
             Event::UserEvent(Ev::Worktrees(html)) => {
                 let _ = webview.evaluate_script(&format!("__ms.wts({})", json!(html)));
+            }
+            Event::UserEvent(Ev::Raise(id)) => {
+                if id != shown(&pid) && s.get(&id).is_ok() {
+                    if let Ok(mut g) = pid.lock() {
+                        *g = id;
+                    }
+                    if let Ok(html) = render(&s, &shown(&pid), &found) {
+                        let _ = webview.load_html(&html);
+                    }
+                }
+                window.set_minimized(false);
+                window.set_focus();
             }
             Event::UserEvent(Ev::Removed(list)) => {
                 let _ = webview.evaluate_script(&format!("__ms.removed({})", json!(list)));
