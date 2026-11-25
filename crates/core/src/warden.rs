@@ -745,7 +745,15 @@ pub(crate) mod tests {
         assert!(format!("{err}").contains("이미 실행 중"));
         assert!(s.try_lock("action-other", "other").is_ok());
         drop(held);
-        assert!(s.try_lock("action-docker-prune", "docker-prune").is_ok());
+        // A process another test thread is forking shares the lock until it
+        // execs, so the release can lag for a moment.
+        let freed = (0..100).any(|_| {
+            s.try_lock("action-docker-prune", "docker-prune").is_ok() || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(freed);
     }
 
     #[test]
