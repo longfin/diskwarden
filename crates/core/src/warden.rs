@@ -18,6 +18,11 @@ use crate::util::{
 };
 use crate::worktrees::{self, Worktree};
 
+/// Held while a run is in progress, so a second window, the tray or the CLI
+/// can't start the same thing twice. Released on drop, or by the OS if the
+/// process dies.
+pub struct RunLock(#[allow(dead_code)] std::fs::File);
+
 /// Result of a per-item action.
 pub struct ActionRun {
     pub exit: Option<i32>,
@@ -304,6 +309,13 @@ impl Warden {
 
     // ------------------------------------------------------------ tick
     pub fn tick(&self, force: bool) -> Result<TickOutcome> {
+        // Overlapping scans would each file a proposal. A scheduled tick just
+        // yields to the one already running; a user-asked scan says so.
+        let _lock = match self.try_lock("scan", "스캔") {
+            Ok(l) => l,
+            Err(_) if !force => return Ok(TickOutcome::Quiet),
+            Err(e) => return Err(e),
+        };
         let sample = self.measure()?;
         self.warm_worktree_sizes();
         let trend = self.trend();
@@ -418,6 +430,11 @@ impl Warden {
     // ------------------------------------------------------------ execute
     /// Re-scan, refuse if the plan grew, then run `mo clean`.
     pub fn execute(&self, p: &mut Proposal, actor: &str) -> Result<bool> {
+        let _lock = self.try_lock("clean", "정리")?;
+        // Another process may have run it while we waited for the lock.
+        if let Ok(cur) = self.get(&p.id) {
+            *p = cur;
+        }
         if p.status != Status::Pending {
             bail!("proposal {} is {}, not pending", p.id, p.status.as_str());
         }
@@ -481,6 +498,7 @@ impl Warden {
         if a.interactive && !attached {
             bail!("{} needs a terminal: run `diskwarden run {}`", a.id, a.id);
         }
+        let _lock = self.try_lock(&format!("action-{}", a.id), a.id)?;
         let mut cmd =
             actions::command(a.run).with_context(|| format!("{} not found on PATH", a.tool))?;
         self.log(&format!(
@@ -518,6 +536,33 @@ impl Warden {
             freed_bytes: freed,
             output,
         })
+    }
+
+    /// Take the cross-process lock for `key`, or fail at once if another run
+    /// holds it. `what` names the run in the error the user sees.
+    pub fn try_lock(&self, key: &str, what: &str) -> Result<RunLock> {
+        let dir = self.state.join("locks");
+        std::fs::create_dir_all(&dir)?;
+        let name: String = key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(format!("{name}.lock")))?;
+        match f.try_lock() {
+            Ok(()) => Ok(RunLock(f)),
+            Err(std::fs::TryLockError::WouldBlock) => bail!("이미 실행 중이에요: {what}"),
+            Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+        }
     }
 
     /// Append to actions.jsonl and, if given, to the proposal's done list.
@@ -578,6 +623,7 @@ impl Warden {
     /// (id `worktree:<path>`).
     pub fn remove_worktree(&self, wt: &Worktree, proposal: Option<&str>) -> Result<u64> {
         let id = format!("{}{}", worktrees::ID_PREFIX, wt.path.display());
+        let _lock = self.try_lock(&format!("wt-{}", wt.path.display()), &wt.name())?;
         match worktrees::remove(wt, self.cfg.worktrees.min_idle_days) {
             Ok(bytes) => {
                 self.record(&id, Some(0), bytes as i64, proposal)?;
@@ -686,5 +732,35 @@ pub(crate) mod tests {
         let mut p = proposal("x", ts(now()));
         p.status = Status::Rejected;
         assert!(s.execute(&mut p, "test").is_err());
+    }
+
+    #[test]
+    fn a_held_run_lock_refuses_a_second_run() {
+        let (_d, s) = warden();
+        let held = s.try_lock("action-docker-prune", "docker-prune").unwrap();
+        let err = s
+            .try_lock("action-docker-prune", "docker-prune")
+            .err()
+            .unwrap();
+        assert!(format!("{err}").contains("이미 실행 중"));
+        assert!(s.try_lock("action-other", "other").is_ok());
+        drop(held);
+        // A process another test thread is forking shares the lock until it
+        // execs, so the release can lag for a moment.
+        let freed = (0..100).any(|_| {
+            s.try_lock("action-docker-prune", "docker-prune").is_ok() || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(freed);
+    }
+
+    #[test]
+    fn a_scheduled_tick_yields_to_a_running_scan() {
+        let (_d, s) = warden();
+        let _held = s.try_lock("scan", "스캔").unwrap();
+        assert!(matches!(s.tick(false), Ok(TickOutcome::Quiet)));
+        assert!(s.tick(true).is_err());
     }
 }
