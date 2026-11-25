@@ -73,8 +73,8 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
     };
     #[cfg(not(target_os = "linux"))]
     let webview = builder.build(&window)?;
-    // The page is up instantly with "확인 중…"; probes (seconds) fill it in.
-    reprobe(&s, &shown(&pid), &probe_proxy);
+    // The page is up instantly with "확인 중…" and asks for the probes
+    // (seconds) once loaded: see the `probe` command.
     if s.cfg.worktrees.enabled {
         let (s, found, proxy) = (s.clone(), found.clone(), probe_proxy.clone());
         thread::spawn(move || {
@@ -321,6 +321,7 @@ fn handle(
                         reload: true,
                     });
                 }
+                "probe" => reprobe(&s, &pid, &proxy),
                 "rescan" => {
                     let text = match s.tick(true)? {
                         TickOutcome::Proposed(p) | TickOutcome::AutoExecuted(p) => {
