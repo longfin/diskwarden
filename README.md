@@ -27,8 +27,8 @@ diskwarden ui (review window, system webview)
 ```
 
 ## One-off actions
-The LLM never writes commands. The review window shows entries from a **fixed catalog** in
-[`actions.rs`](crates/core/src/actions.rs), and only those that match something in the current scan, whose tool is installed, and whose read-only probe ([`probe.rs`](crates/core/src/probe.rs): `docker system df`, `brew cleanup -n`, a directory size …) shows something to free. Every action runs as an argv (no shell), can be previewed first, and is logged to `actions.jsonl`.
+The LLM never writes the commands that run. The review window shows entries from a **fixed catalog** in
+[`actions.rs`](crates/core/src/actions.rs), and only those that match something in the current scan and whose tool is installed. Where a read-only probe exists ([`probe.rs`](crates/core/src/probe.rs): `docker system df`, `brew cleanup -n`, a directory size …), an action it finds nothing for is hidden and the rest show its estimate. Every action runs as an argv (no shell), can be previewed first, and is logged to `actions.jsonl`.
 
 | id | command | level |
 |---|---|---|
@@ -56,7 +56,7 @@ Claude Code, Codex and Cursor create a git worktree per task (`.claude/worktrees
 
 Each removal re-checks all of this at the moment you press the button, then runs `git worktree remove` without `--force`. Branches are kept.
 
-Worktrees that fail a check are held. A held one can still be removed with "remove anyway" (그래도 삭제): uncommitted changes, untracked files included, go to the repository's `git stash`, commits no branch or remote has get a `diskwarden/<name>` branch, and then the worktree is removed with `--force`. One that a running session is using is never removed. Use the "agent worktrees" section of the review window or `diskwarden worktrees [--clean]`. Patterns, roots and the idle period are set under `[worktrees]` in the config.
+Worktrees that fail a check are held. A held one can still be removed with "remove anyway" (그래도 삭제): uncommitted changes, untracked files included, go to the repository's `git stash`, commits no branch or remote has get a `diskwarden/<name>` branch, and then the worktree is removed with `--force`. One locked by a live Claude Code session is never removed. Other locks (Codex, Cursor, a manual `git worktree lock`) carry no process to check, so "remove anyway" unlocks them too. Use the "agent worktrees" section of the review window or `diskwarden worktrees [--clean]`. Patterns, roots and the idle period are set under `[worktrees]` in the config.
 
 ## Build and install
 ```bash
@@ -114,9 +114,9 @@ crates/cli    diskwarden binary
 The tray and the review window are separate processes, since each needs an event loop on its main thread. The tray does not own the scan schedule, so quitting it does not stop monitoring.
 
 ## Safety principles
-- The LLM never produces paths or commands. It only says approve or hold on Mole's plan; one-off commands come from the fixed catalog alone.
+- Nothing the LLM writes is executed. It only says approve or hold on Mole's plan and writes advice for a person to read; one-off commands come from the fixed catalog alone.
 - The review window can run only the action ids it rendered for that proposal.
-- Hard rules (for example, emptying the Trash) are always high risk and force a hold. A held plan can be run from the window only after ticking the risk acknowledgement (위험 항목을 확인했고 그래도 실행).
+- Hard rules (for example, emptying the Trash) are always high risk and force a hold. While a high risk still applies (say, the Trash has not been emptied since the scan), a held plan can be run from the window only after ticking the risk acknowledgement (위험 항목을 확인했고 그래도 실행).
 - Numbers come from Mole's output and the read-only probes; numbers from the LLM are discarded. An action's "evidence" is the matching Mole line shown as-is, not a promise of space freed.
 - `auto_execute` is off by default. Even when on, it runs only below `critical_free_gb`, on an approve verdict, with no high risks.
 
