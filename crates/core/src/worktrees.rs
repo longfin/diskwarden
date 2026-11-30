@@ -566,15 +566,22 @@ pub fn remove_anyway(wt: &Worktree) -> Result<(u64, Vec<String>)> {
             kept.push(format!("브랜치에 없던 커밋 {only_here}개 → 브랜치 {name}"));
         }
     }
+    let p = path.to_string_lossy();
     if fresh.locked.is_some() {
-        git(&wt.repo, &["worktree", "unlock", &path.to_string_lossy()])?;
+        git(&wt.repo, &["worktree", "unlock", &p])?;
     }
-    // Everything worth keeping is saved; what's left is ignored files (builds,
-    // node_modules), which need --force to drop.
-    git(
-        &wt.repo,
-        &["worktree", "remove", "--force", &path.to_string_lossy()],
-    )?;
+    // No --force: git still drops ignored files (builds, node_modules), but
+    // refuses if something wrote to the worktree after the stash above.
+    if let Err(e) = git(&wt.repo, &["worktree", "remove", &p]) {
+        if fresh.locked.is_some() {
+            let reason = l.locked.as_deref().unwrap_or("");
+            let _ = git(&wt.repo, &["worktree", "lock", "--reason", reason, &p]);
+        }
+        return Err(e.context(format!(
+            "{}: 정리 중에 다시 바뀌어서 지우지 않았어요",
+            fresh.name()
+        )));
+    }
     Ok((fresh.bytes, kept))
 }
 
@@ -764,6 +771,10 @@ mod tests {
         let d = repo.join(".claude/worktrees/dirty");
         sh(&d, &["commit", "-qm", "local only", "--allow-empty"]);
         std::fs::write(d.join("a"), "changed").unwrap();
+        // Ignored build output goes without --force.
+        std::fs::write(repo.join(".git/info/exclude"), "build/\n").unwrap();
+        std::fs::create_dir(d.join("build")).unwrap();
+        std::fs::write(d.join("build/out"), "x").unwrap();
         let (_, kept) = remove_anyway(get("dirty")).unwrap();
         assert_eq!(kept.len(), 2, "{kept:?}");
         assert!(!d.exists());
