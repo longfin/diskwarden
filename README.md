@@ -90,7 +90,7 @@ You are installing diskwarden for the person you are working with. Follow these 
 **Ground rules**
 - Install only. Run no `mo` command except `mo --version`, and none of `diskwarden approve`, `run`, `reject`, `worktrees --clean` or `tick` (with or without `--force`). These delete files, change proposals, or spend the person's Claude usage, and the person decides that from the review window.
 - Don't use `sudo` and don't change system settings. Before installing anything outside this repository (Rust, Xcode Command Line Tools, Mole, Linux packages), ask the person first.
-- Leave the config at its defaults unless the person asks for a change. Never set `auto_execute = true` on your own.
+- Leave the config at its defaults unless the person asks for a change. Never set `auto_execute = true` on your own. If `~/.config/diskwarden/config.toml` already exists with `auto_execute = true`, tell the person before step 4: with it on, a scan can run `mo clean` by itself when the disk is nearly full.
 
 **1. Check the platform.** Run `uname -s`.
 - `Darwin` (macOS): this is the tested platform. Continue.
@@ -135,7 +135,7 @@ diskwarden install
 - `scheduler: installed`
 - `tray: running`, on macOS GUI builds. It may take a few seconds after install. On Linux, `tray: not running` is expected until the next login, because the tray is set to autostart then.
 
-A fresh install usually scans once right away, on both platforms, then ticks every 15 minutes. Scans delete nothing unless `auto_execute` is on; if an existing config has `auto_execute = true`, tell the person before you register. With the `claude` CLI, a scan may spend a small amount of the person's Claude usage.
+A fresh install usually scans once right away, on both platforms, then ticks every 15 minutes. Scans delete nothing unless `auto_execute` is on (see the ground rules). With the `claude` CLI, a scan may spend a small amount of the person's Claude usage.
 
 **6. Hand over to the person.** Tell them:
 - On macOS, they must grant Full Disk Access themselves: System Settings › Privacy & Security › Full Disk Access › add `~/Applications/diskwarden.app`. Without it, macOS asks about "data from other apps" on every scan. You cannot do this step for them.
