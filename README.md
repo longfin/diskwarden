@@ -100,7 +100,7 @@ You are installing diskwarden for the person you are working with. Follow these 
 **2. Check the prerequisites.**
 - macOS: `xcode-select -p`. If it fails, ask the person to run `xcode-select --install`; git and the Rust linker need it.
 - Linux: `cc --version`. The Rust linker needs a C toolchain for every build. If it is missing, ask before installing `build-essential` (it is in the package line in step 4); if the person declines, stop.
-- `cargo --version`. If it isn't found, try `~/.cargo/bin/cargo --version` before calling Rust missing: agent shells often lack `~/.cargo/bin` on PATH. If that works, run `export PATH="$HOME/.cargo/bin:$PATH"` and continue. It must be 1.90 or newer (the locked `tray-icon` and `muda` need it; a `--no-default-features` build needs 1.89 for std `File::try_lock`). If it is missing, ask the person to install Rust from https://rustup.rs; if it is older, ask before running `rustup update` (a distro-packaged cargo is usually too old).
+- `cargo --version`. If it isn't found, try `~/.cargo/bin/cargo --version` before calling Rust missing: agent shells often lack `~/.cargo/bin` on PATH. If that works, continue, but your shell may not keep variables between commands, so start each later command that needs cargo or diskwarden with `PATH="$HOME/.cargo/bin:$PATH"`. It must be 1.90 or newer (the locked `tray-icon` and `muda` need it; a `--no-default-features` build needs 1.89 for std `File::try_lock`). If it is missing, ask the person to install Rust from https://rustup.rs; if it is older, ask before running `rustup update` (a distro-packaged cargo is usually too old).
 - `mo --version`. diskwarden can't scan without Mole, so if it is missing, stop until it is installed. On macOS, ask before running `brew install tw93/tap/mole`. Elsewhere, point the person to https://github.com/tw93/Mole.
 - `claude --version`. This one is optional: without it diskwarden judges plans with built-in rules. If it is missing, mention this and continue. Scheduled scans don't use your shell's PATH: they find `claude` only on the job's PATH (macOS: `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`) or at `~/.local/bin/claude`. If `command -v claude` points elsewhere (nvm, a custom npm prefix), tell the person scheduled scans will use the built-in rules.
 
@@ -128,6 +128,7 @@ sudo apt-get update && sudo apt-get install -y build-essential libgtk-3-dev libx
 cargo install --path crates/cli --locked
 diskwarden install
 ```
+- `cargo install` puts `diskwarden` in `~/.cargo/bin`. If that is not on PATH, use `~/.cargo/bin/diskwarden` for `install` and every later command, and tell the person.
 - The `apt-get` line is the one exception to the no-`sudo` rule, and only with the person's OK.
 - Without the GTK/WebKit packages, or for a CLI-only setup, keep `build-essential` and use `cargo install --path crates/cli --locked --no-default-features`. It has no tray and no review window; notifications are plain `notify-send` messages.
 
