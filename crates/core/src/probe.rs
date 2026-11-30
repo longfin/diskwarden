@@ -197,6 +197,35 @@ fn output(argv: &[&str]) -> Option<String> {
 }
 
 /// `docker system df --format '{{json .}}'` → Type → reclaimable bytes.
+/// Whether this process has macOS Full Disk Access: Some(false) means Mole's
+/// scans will raise "access data from other apps" prompts. Reading TCC.db
+/// never prompts; it just fails without the grant. None off macOS / unknown.
+pub fn full_disk_access() -> Option<bool> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let home = std::env::var_os("HOME")?;
+    let db = Path::new(&home).join("Library/Application Support/com.apple.TCC/TCC.db");
+    match std::fs::File::open(db) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// True when the user's Trash is verifiably empty right now (macOS; a
+/// leftover `.DS_Store` doesn't count). Unreadable or elsewhere: false.
+pub fn trash_empty() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    std::fs::read_dir(Path::new(&home).join(".Trash"))
+        .is_ok_and(|mut d| d.all(|e| e.is_ok_and(|e| e.file_name() == ".DS_Store")))
+}
+
 pub fn parse_docker_df(text: &str) -> HashMap<String, f64> {
     text.lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())

@@ -640,6 +640,33 @@ impl Warden {
         }
     }
 
+    /// Remove a held agent worktree on request, stashing/branching what it
+    /// had first (see [`worktrees::remove_anyway`]). Returns bytes and notes.
+    pub fn remove_worktree_anyway(
+        &self,
+        wt: &Worktree,
+        proposal: Option<&str>,
+    ) -> Result<(u64, Vec<String>)> {
+        let id = format!("{}{}", worktrees::ID_PREFIX, wt.path.display());
+        let _lock = self.try_lock(&format!("wt-{}", wt.path.display()), &wt.name())?;
+        match worktrees::remove_anyway(wt) {
+            Ok((bytes, kept)) => {
+                self.record(&id, Some(0), bytes as i64, proposal)?;
+                self.log(&format!(
+                    "worktree removed on request: {} ({}){}",
+                    wt.path.display(),
+                    gb(bytes as f64),
+                    kept.iter().map(|k| format!("; {k}")).collect::<String>()
+                ));
+                Ok((bytes, kept))
+            }
+            Err(e) => {
+                self.log(&format!("worktree kept: {}: {e:#}", wt.path.display()));
+                Err(e)
+            }
+        }
+    }
+
     pub fn reject(&self, p: &mut Proposal) -> Result<()> {
         p.status = Status::Rejected;
         self.save(p)?;

@@ -1,9 +1,9 @@
 //! Proposal rendering: Markdown for terminals, and the interactive page shown
 //! in the review window (`diskwarden ui`). The page talks to Rust only via
 //! `window.ipc.postMessage({cmd, id})`; Rust answers with `__ms.done(...)`.
-use crate::actions::{Match, Risk, display, find};
+use crate::actions::{Match, Risk, display, find, opener};
 use crate::disk::Growth;
-use crate::judge::{Severity, Verdict};
+use crate::judge::{Judgment, Severity, Verdict, review_item};
 use crate::util::gb;
 use crate::warden::{ActionDone, Proposal, Status, verdict_str};
 use crate::worktrees::{ID_PREFIX, Lock, Worktree};
@@ -15,6 +15,39 @@ pub struct Live {
     /// The agent-worktree section: None hides it, "" shows "찾는 중…" until
     /// `__ms.wts(worktree_section(..))` arrives, otherwise that html, already found.
     pub worktrees: Option<String>,
+    /// The Trash is empty now, so a scan-time "would empty Trash" risk is moot.
+    pub trash_empty: bool,
+    /// macOS Full Disk Access for this app; Some(false) shows how to grant it.
+    pub full_disk_access: Option<bool>,
+}
+
+/// A scan-time risk that no longer applies, judged against the disk now.
+fn resolved(item: &str, live: Option<&Live>) -> bool {
+    live.is_some_and(|l| l.trash_empty) && item.to_lowercase().starts_with("trash")
+}
+
+/// Held only for high risks that have since gone away (e.g. Trash already
+/// emptied): no longer needs the "I checked the risks" box.
+fn cleared(j: &Judgment, live: Option<&Live>) -> bool {
+    let mut high = j
+        .risks
+        .iter()
+        .filter(|r| r.severity == Severity::High)
+        .peekable();
+    j.verdict == Verdict::Hold && high.peek().is_some() && high.all(|r| resolved(&r.item, live))
+}
+
+/// Whether approving needs the "I checked the risks" box, judged on the Trash
+/// as it is now: the page may have been rendered before something was trashed.
+pub fn needs_ack(j: &Judgment, trash_empty: bool) -> bool {
+    let live = Live {
+        free: 0,
+        trend: None,
+        worktrees: None,
+        trash_empty,
+        full_disk_access: None,
+    };
+    j.verdict == Verdict::Hold && !cleared(j, Some(&live))
 }
 
 /// The 24h free-space trend in words.
@@ -173,7 +206,12 @@ pub fn markdown(p: &Proposal, actions: &[Match]) -> String {
         l.extend([String::new(), "## 참고 (LLM 제안, 자동 실행 안 함)".into()]);
         l.extend(j.manual_suggestions.iter().map(|s| {
             let est = s.est_gb.map(|g| format!(" ({g}GB)")).unwrap_or_default();
-            format!("- **{}**{est}: {} — {}", s.title, s.how, s.why)
+            let runs: String = related(p, &open, &s.title)
+                .1
+                .iter()
+                .map(|m| format!(" · `diskwarden run {}`", m.action.id))
+                .collect();
+            format!("- **{}**{est}: {} — {}{runs}", s.title, s.how, s.why)
         }));
     }
     l.extend([
@@ -229,6 +267,12 @@ h1{font-size:19px;margin:0 0 2px} h2{font-size:12px;margin:26px 0 8px;color:var(
 button[data-cmd=preview].on{border-color:var(--dim);background:var(--code)}
 .act pre{margin:0;max-height:220px;overflow:auto;background:var(--code);padding:8px;border-radius:6px;font-size:12px;white-space:pre-wrap}
 .badge{font-size:11px;padding:1px 6px;border-radius:9px;border:1px solid currentColor;margin-left:6px;font-weight:500}
+.sugg{list-style:none;margin:0;padding:0}
+.sg{display:grid;grid-template-columns:6.2em 1fr;gap:14px;padding:12px 0;border-top:1px solid var(--line)} .sg:first-child{border-top:0;padding-top:2px}
+.sg-size{font-size:20px;font-weight:700;line-height:1.25;color:var(--accent);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.sg-size.none{font-size:13px;font-weight:500;color:var(--dim);padding-top:4px}
+@media (max-width:480px){.sg{grid-template-columns:1fr;gap:2px}.sg-size{text-align:left}}
+.sg-btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
 .est{font-size:12.5px;font-weight:600;margin-left:8px;color:var(--accent);font-variant-numeric:tabular-nums}
 .badge.safe{color:var(--accent)} .badge.caution{color:var(--warn)}
 button{font:inherit;font-size:13px;padding:5px 11px;border-radius:7px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;white-space:nowrap}
@@ -241,10 +285,12 @@ summary{display:grid;grid-template-columns:1fr 2fr auto auto;gap:10px;align-item
 .bar{height:7px;background:var(--line);border-radius:4px;overflow:hidden} .bar i{display:block;height:100%;background:var(--accent)}
 .num{font-variant-numeric:tabular-nums}
 ul{padding-left:18px;margin:6px 0} li{margin:5px 0}
-.risk.high b{color:var(--bad)} .risk.medium b{color:var(--warn)} .risk.low b{color:var(--dim)}
+.fda{border-color:var(--warn)} .fda button{margin-left:6px}
+.risk.resolved{opacity:.6} .risk.resolved b{color:var(--accent)} .risk.high b{color:var(--bad)} .risk.medium b{color:var(--warn)} .risk.low b{color:var(--dim)}
 code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:12px}
 .head{display:flex;justify-content:space-between;align-items:start;gap:12px}
-.act{transition:opacity .5s,transform .5s} .act.gone{opacity:0;transform:translateX(24px)}
+.act{transition:opacity .5s,transform .5s,background .4s} .act.gone{opacity:0;transform:translateX(24px)}
+.act.flash{background:color-mix(in srgb,var(--accent) 14%,transparent)}
 #acts:not(:has(.act)){display:none}
 [hidden]{display:none!important}
 #wts .act{padding:10px 0} .wt-held summary{display:block;padding:8px 0;color:var(--dim)} .wt-held .act:last-child{border-bottom:0}
@@ -266,7 +312,20 @@ window.__ms={ done(req,ok,text,freed){ busy=false; setBusy(false); const cb=pend
   keep(list){ const m=new Map(list);
     $$('#acts .act').forEach(c=>{ if(c.classList.contains('gone')) return;
       if(!m.has(c.dataset.id)){ c.classList.add('gone'); setTimeout(()=>{ c.remove(); if(!$('#acts .act')) $('#acts-empty').hidden=false; },600); return; }
-      const e=$('.est',c), l=m.get(c.dataset.id); if(e){ e.textContent=l||''; e.hidden=!l; } }); } };
+      const e=$('.est',c), l=m.get(c.dataset.id); if(e){ e.textContent=l||''; e.hidden=!l; } }); sgSync(); } };
+// 참고 rows point at the per-item cards above; a button goes when its card does.
+const live=id=>$(`#acts .act[data-id="${id}"]:not(.gone)`);
+function sgSync(){ $$('.sg-btns button').forEach(b=>{
+  if(b.dataset.goto){ const cs=b.dataset.goto.split(' ').map(live).filter(Boolean); b.hidden=!cs.length;
+    b.textContent=cs.length===1?`↑ ${cs[0].dataset.title}`:`↑ 건별 실행 ${cs.length}개 보기`; }
+  else if(b.dataset.cmd==='terminal') b.hidden=!live(b.dataset.id); });
+  $$('.sg-btns').forEach(r=>r.hidden=!$$('button',r).some(b=>!b.hidden)); }
+$$('.sg-btns button').forEach(b=>{ b.onclick=()=>{
+  if(!b.dataset.goto){ send(b.dataset.cmd,b.dataset.id,(ok,t)=>toast(t)); return; }
+  const cs=b.dataset.goto.split(' ').map(live).filter(Boolean); if(!cs.length) return;
+  cs[0].scrollIntoView({behavior:'smooth',block:'center'});
+  cs.forEach(c=>{ c.classList.add('flash'); setTimeout(()=>c.classList.remove('flash'),1800); }); }; });
+sgSync();
 function arm(btn,label,go){ if(btn.classList.contains('armed')){ btn.classList.remove('armed'); btn.textContent=label; go(); return; }
   btn.classList.add('armed'); btn.textContent='확인: 실행'; setTimeout(()=>{ if(btn.classList.contains('armed')){ btn.classList.remove('armed'); btn.textContent=label; } },3500); }
 $$('#acts .act').forEach(card=>{
@@ -289,7 +348,7 @@ $$('#acts .act').forEach(card=>{
 });
 // A finished item leaves the list and joins "완료".
 function finish(card,freed){
-  card.classList.add('gone');
+  card.classList.add('gone'); sgSync();
   setTimeout(()=>{
     card.remove();
     const li=document.createElement('li'); li.textContent='✓ '+card.dataset.title+' ';
@@ -301,28 +360,49 @@ function finish(card,freed){
 }
 // Agent worktrees arrive after the page (sizing takes a while).
 const fmtGB=b=>(b/1e9).toFixed(2)+'GB';
-function wtRecount(){ const rows=$$('#wt-safe .act'), t=$('#wt-total'), c=$('#wt-count');
+function wtRecount(){ heldRecount(); const rows=$$('#wt-safe .act'), t=$('#wt-total'), c=$('#wt-count');
   if(!t) return; if(!rows.length){ t.closest('.plan-head').innerHTML='<div class=dim>지울 수 있는 worktree를 모두 정리했어요.</div>'; return; }
   t.textContent=fmtGB(rows.reduce((s,r)=>s+(+r.dataset.bytes),0)); c.textContent=rows.length; }
+function heldRecount(){ const box=$('.wt-held'); if(!box) return; const rows=$$('.wt-held .act');
+  if(!rows.length){ box.remove(); const h=$('#wts .plan-head'); if(h&&!$('#wt-total')) h.innerHTML='<div class=dim>정리할 worktree가 더 없어요.</div>'; return; }
+  $('#held-count').textContent=rows.length; $('#held-total').textContent=fmtGB(rows.reduce((s,r)=>s+(+r.dataset.bytes),0)); }
 __ms.wts=html=>{ const box=$('#wts'); if(!box) return; box.innerHTML=html;
   $$('#wt-safe .act').forEach(row=>{ const b=$('button[data-cmd=rmwt]',row), label=b.textContent;
     b.onclick=()=>arm(b,label,()=>{ b.textContent='삭제 중…'; send('rmwt',row.dataset.id,(ok,t,freed)=>{ b.textContent=label;
       if(!ok){ toast(t); return; } toast(`삭제 · ${freed} 확보`); finish(row,freed); }); }); });
+  $$('.wt-held .act').forEach(row=>{ const b=$('button[data-cmd=rmwt-anyway]',row); if(!b) return; const label=b.textContent;
+    b.onclick=()=>arm(b,label,()=>{ b.textContent='삭제 중…'; send('rmwt-anyway',row.dataset.id,(ok,t,freed)=>{ b.textContent=label;
+      toast(t); if(ok) finish(row,freed); }); }); });
   const all=$('#rmwt-all'); if(all){ const label=all.textContent; all.onclick=()=>arm(all,label,()=>{ all.textContent='삭제 중…';
     send('rmwt-all','',(ok,t)=>{ all.textContent=label; toast(t); }); }); } };
 { const w=$('#wts'); if(w&&w.dataset.ready) __ms.wts(w.innerHTML); } // already found: bind its buttons
 // rmwt-all reports each removal as [path, freed].
 __ms.removed=list=>list.forEach(([p,freed])=>{ const row=$$('#wt-safe .act').find(r=>r.dataset.id===p); if(row) finish(row,freed); });
+$$('[data-cmd=open-fda]').forEach(b=>b.onclick=()=>send('open-fda','',(ok,t)=>toast(t)));
 const rescan=$('#rescan'); if(rescan) rescan.onclick=()=>{ rescan.textContent='스캔 중… (몇 분 걸려요)'; send('rescan','',(ok,t)=>{ rescan.textContent='다시 스캔'; toast(t); }); };
 const ack=$('#ack'), approve=$('#approve');
 if(ack&&approve){ approve.dataset.locked='1'; approve.disabled=true; ack.onchange=()=>{ approve.disabled=!ack.checked; approve.dataset.locked=ack.checked?'':'1'; }; }
-if(approve){ const label=approve.textContent; approve.onclick=()=>arm(approve,label,()=>{ approve.textContent='재검증 후 실행 중…'; send('approve','',(ok,t)=>{ approve.textContent=label; toast(t); }); }); }
+if(approve){ const label=approve.textContent; approve.onclick=()=>arm(approve,label,()=>{ approve.textContent='재검증 후 실행 중…'; send('approve',ack&&ack.checked?'ack':'',(ok,t)=>{ approve.textContent=label; toast(t); }); }); }
 const reject=$('#reject'); if(reject) reject.onclick=()=>send('reject','',(ok,t)=>toast(t));
 // After approve/reject the window reloads this page from Rust with the new status.
 // Every load (first open, or a reload after rescan/approve/reject) asks for the
 // estimates itself, once `__ms` exists: a push from Rust can beat the page.
 if($('#acts .act')) window.ipc.postMessage(JSON.stringify({req:0,cmd:'probe',id:''}));
 "#;
+
+/// What can be done about a suggestion from here: the review-only item it is
+/// about (index into the digest) and the offered actions that handle that item.
+fn related<'a>(p: &Proposal, open: &[&'a Match], title: &str) -> (Option<usize>, Vec<&'a Match>) {
+    let item = review_item(title, &p.digest);
+    let acts = item.map_or(vec![], |i| {
+        let what = &p.digest.review_only[i].what;
+        open.iter()
+            .copied()
+            .filter(|m| m.action.handles(what))
+            .collect()
+    });
+    (item, acts)
+}
 
 /// An action already run successfully against this proposal: no longer offered.
 fn finished(p: &Proposal, m: &Match) -> bool {
@@ -383,8 +463,10 @@ pub fn worktree_section(wts: &[Worktree], min_idle_days: f64) -> String {
             agent = esc(&w.agent),
             btn = if button {
                 r#"<button data-cmd="rmwt">삭제</button>"#
-            } else {
+            } else if w.in_use() {
                 ""
+            } else {
+                r#"<button data-cmd="rmwt-anyway">그래도 삭제</button>"#
             },
             why = esc(&why),
             sep = if why.is_empty() { "" } else { " · " },
@@ -406,14 +488,14 @@ pub fn worktree_section(wts: &[Worktree], min_idle_days: f64) -> String {
         String::new()
     } else {
         format!(
-            r#"<details class=wt-held><summary>보류 {}개 · {} <span class=dim>— 작업이 남아 있을 수 있어 건드리지 않아요</span></summary>{}</details>"#,
+            r#"<details class=wt-held><summary>보류 <span id=held-count>{}</span>개 · <span id=held-total>{}</span> <span class=dim>— 작업이 남아 있을 수 있어 자동으로는 건드리지 않아요</span></summary>{}</details>"#,
             held.len(),
             total(&held),
             held.iter().map(|w| row(w, false)).collect::<String>()
         )
     };
     format!(
-        r#"{head}<div id=wt-safe>{safe_rows}</div>{held_block}<div class=dim style="margin-top:8px">삭제는 <code>git worktree remove</code>(강제 옵션 없음)로, 누르는 순간 다시 확인한 뒤 실행해요. 브랜치는 지우지 않습니다.</div>"#
+        r#"{head}<div id=wt-safe>{safe_rows}</div>{held_block}<div class=dim style="margin-top:8px">삭제는 누르는 순간 다시 확인한 뒤 <code>git worktree remove</code>로 해요. 브랜치는 지우지 않습니다. 보류 항목의 <b>그래도 삭제</b>는 커밋 안 한 변경을 저장소의 <code>git stash</code>에, 어느 브랜치에도 없는 커밋은 <code>diskwarden/…</code> 브랜치에 남긴 뒤 지워요. 두 경우 모두 git이 무시하는 파일(빌드 결과, <code>node_modules</code>, <code>.env</code> 등)은 남기지 않고 <b>영구히 지워요</b>. 실행 중인 세션이 쓰는 건 지울 수 없어요.</div>"#
     )
 }
 
@@ -426,6 +508,7 @@ fn hhmm(ts: &str) -> &str {
 /// proposal's scan-time figures are shown (they go stale as you clean).
 pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
     let (j, d) = (&p.judgment, &p.digest);
+    let open: Vec<&Match> = actions.iter().filter(|m| !finished(p, m)).collect();
     let max = d.sections.iter().map(|s| s.bytes).fold(1.0, f64::max);
     let acts: String = actions
         .iter()
@@ -497,7 +580,14 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
         .sections
         .iter()
         .map(|s| {
-            let entries: String = s.entries.iter().map(|e| format!("<li>{}</li>", esc(&e.what))).collect();
+            let entries: String = s
+                .entries
+                .iter()
+                .map(|e| {
+                    let now = if resolved(&e.what, live) { " <span class=dim>· 지금은 비어 있음</span>" } else { "" };
+                    format!("<li>{}{now}</li>", esc(&e.what))
+                })
+                .collect();
             let more = if s.entry_count > s.entries.len() {
                 format!("<li class=dim>외 {}건</li>", s.entry_count - s.entries.len())
             } else {
@@ -513,8 +603,9 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
             )
         })
         .collect();
+    let cleared = cleared(j, live);
     let plan_actions = if p.status == Status::Pending {
-        let hold = j.verdict == Verdict::Hold;
+        let hold = j.verdict == Verdict::Hold && !cleared;
         format!(
             r#"<div class="plan-actions">{ack}<button id="approve" data-cmd="approve" class="primary">mo clean 전체 실행 ({pot})</button><button id="reject" data-cmd="reject">이 제안 거절</button></div>"#,
             ack = if hold {
@@ -534,6 +625,12 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
         .risks
         .iter()
         .map(|r| {
+            if resolved(&r.item, live) {
+                return format!(
+                    "<li class=\"risk resolved\"><b>해소</b> <s>{}</s><div class=dim>휴지통이 지금 비어 있어서 해당 없음</div></li>",
+                    esc(&r.item)
+                );
+            }
             format!(
                 "<li class=\"risk {0}\"><b>{0}</b> {1}<div class=dim>{2}</div></li>",
                 sev(r.severity),
@@ -542,13 +639,52 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
             )
         })
         .collect();
-    let sugg: String = j
-        .manual_suggestions
+    // Biggest first, size up front: the number is what decides whether it's
+    // worth the manual work.
+    let mut by_size: Vec<_> = j.manual_suggestions.iter().collect();
+    by_size.sort_by(|a, b| b.est_gb.unwrap_or(0.0).total_cmp(&a.est_gb.unwrap_or(0.0)));
+    let sugg: String = by_size
         .iter()
         .map(|s| {
-            let est = s.est_gb.map(|g| format!(" · {g}GB")).unwrap_or_default();
+            let size = match s.est_gb {
+                Some(g) if g >= 0.01 => format!("<span class=sg-size>{}</span>", gb(g * 1e9)),
+                Some(_) => "<span class=\"sg-size none\">소량</span>".into(),
+                None => "<span class=\"sg-size none\">—</span>".into(),
+            };
+            // Buttons come from the fixed catalog and Mole's own line for the
+            // item, never from the suggestion's text.
+            let (item, acts) = related(p, &open, &s.title);
+            let (pick, direct): (Vec<&Match>, Vec<&Match>) =
+                acts.into_iter().partition(|m| m.action.interactive);
+            let mut btns: String = pick
+                .iter()
+                .map(|m| {
+                    format!(
+                        r#"<button data-cmd="terminal" data-id="{}">{} · 터미널</button>"#,
+                        m.action.id,
+                        esc(m.action.title)
+                    )
+                })
+                .collect();
+            if !direct.is_empty() {
+                let ids: Vec<_> = direct.iter().map(|m| m.action.id).collect();
+                btns += &format!(r#"<button data-goto="{}"></button>"#, ids.join(" "));
+            }
+            if let Some(i) = item
+                && let Some(o) = opener(&d.review_only[i].what)
+            {
+                btns += &format!(
+                    r#"<button data-cmd="open-item" data-id="{i}">{}</button>"#,
+                    esc(&o.label())
+                );
+            }
+            let btns = if btns.is_empty() {
+                btns
+            } else {
+                format!("<div class=sg-btns>{btns}</div>")
+            };
             format!(
-                "<li><b>{}</b><span class=dim>{est}</span><div>{}</div><div class=dim>{}</div></li>",
+                "<li class=sg>{size}<div><b>{}</b><div>{}</div><div class=dim>{}</div>{btns}</div></li>",
                 esc(&s.title),
                 inline(&s.how),
                 esc(&s.why)
@@ -559,6 +695,7 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
     // section's header, next to its size, risks and run button.
     let (verdict_class, verdict_text) = match j.verdict {
         Verdict::Approve => ("v-approve", "실행해도 안전"),
+        Verdict::Hold if cleared => ("v-approve", "확인 필요였던 항목 해소됨"),
         Verdict::Hold => ("v-hold", "확인 필요"),
     };
     format!(
@@ -567,7 +704,7 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
 <div class=head><div><h1>디스크 정리</h1><div class=dim>{id} · {created} · 트리거: {reason} · Mole {mv}</div></div>
 <button id=rescan data-cmd=rescan title="mo clean --dry-run 을 다시 돌립니다 (삭제 안 함)">다시 스캔</button></div>
 <div class=kpis><div><span class=dim>여유 공간 (지금)</span><b id=free>{free}</b><span class=dim>스캔 시 {free_scan} · {trend}</span></div></div>
-<div class=card>{summary}</div>
+{fda}<div class=card>{summary}</div>
 <h2>바로 실행 (건별)</h2>{acts_block}
 {done_block}
 {wt_block}
@@ -603,6 +740,11 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
             ),
         },
         summary = esc(&j.summary_ko),
+        fda = if live.and_then(|l| l.full_disk_access) == Some(false) {
+            r#"<div class="card fda"><b>전체 디스크 접근 권한이 없어요.</b> 그래서 스캔할 때마다 macOS가 “다른 앱의 데이터에 접근” 허용 창을 띄울 수 있어요. 시스템 설정 › 개인정보 보호 및 보안 › <b>전체 디스크 접근 권한</b>에서 diskwarden을 켜 주세요. <button data-cmd=open-fda>설정 열기</button></div>"#
+        } else {
+            ""
+        },
         risk_block = if risks.is_empty() {
             String::new()
         } else {
@@ -612,7 +754,7 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
             String::new()
         } else {
             format!(
-                "<h2>참고 <span class=dim>(LLM 제안, 자동 실행 안 함)</span></h2><div class=card><ul>{sugg}</ul></div>"
+                "<h2>참고 <span class=dim>(설명은 LLM 제안 · 버튼은 고정 목록 · 자동 실행 안 함)</span></h2><div class=card><ul class=sugg>{sugg}</ul></div>"
             )
         },
     )
@@ -641,6 +783,39 @@ mod tests {
         );
         assert!(trend_text(Some(&g(-30.0, None))).contains("늘어나는 중"));
         assert_eq!(trend_text(Some(&g(0.0, None))), "최근 큰 변화 없음");
+    }
+
+    #[test]
+    fn emptied_trash_clears_its_risk() {
+        let p = crate::warden::tests::proposal("p", crate::util::ts(crate::util::now()));
+        assert!(
+            p.judgment
+                .risks
+                .iter()
+                .any(|r| r.item.to_lowercase().starts_with("trash"))
+        );
+        let live = |trash_empty| Live {
+            free: 1,
+            trend: None,
+            worktrees: None,
+            trash_empty,
+            full_disk_access: Some(false),
+        };
+        let full = page(&p, &[], Some(&live(false)));
+        assert!(full.contains(r#"id="ack""#) && full.contains("확인 필요"));
+        let empty = page(&p, &[], Some(&live(true)));
+        assert!(empty.contains("risk resolved") && empty.contains("지금은 비어 있음"));
+        assert!(
+            !empty.contains(r#"id="ack""#),
+            "no ack box once the only high risk is gone"
+        );
+        // Approving re-checks the Trash as it is then, not as it was drawn.
+        assert!(!needs_ack(&p.judgment, true));
+        assert!(needs_ack(&p.judgment, false));
+        assert!(
+            empty.contains("data-cmd=open-fda"),
+            "no FDA → says how to grant it"
+        );
     }
 
     #[test]
@@ -682,7 +857,11 @@ mod tests {
         );
         assert!(html.contains("모두 삭제") && html.contains(r#"id=wt-total>4.00GB"#));
         assert!(html.contains("끝난 세션이 남긴 잠금"));
-        assert!(html.contains("보류 1개") && html.contains("커밋 안 한 변경 3개"));
+        assert!(
+            html.contains("보류 <span id=held-count>1</span>개")
+                && html.contains("영구히 지워요")
+                && html.contains("커밋 안 한 변경 3개")
+        );
         assert_eq!(
             html.matches(r#"data-cmd="rmwt""#).count(),
             2,
@@ -693,6 +872,34 @@ mod tests {
             "worktree 삭제 · r/a"
         );
         assert!(worktree_section(&[], 3.0).contains("없어요"));
+    }
+
+    #[test]
+    fn suggestions_carry_their_actions() {
+        use crate::actions::relevant;
+        let mut p = crate::warden::tests::proposal("p", crate::util::ts(crate::util::now()));
+        let ms = relevant(&p.digest, |_| true);
+        let sugg = |html: &str| html[html.find("<ul class=sugg>").unwrap()..].to_string();
+        let html = sugg(&page(&p, &ms, None));
+        assert!(
+            html.contains(r#"data-cmd="terminal" data-id="hf-cache""#),
+            "picker opens straight from the row"
+        );
+        assert!(
+            html.contains(r#"data-goto="docker-build-cache docker-dangling-images"#),
+            "one-shot actions point at their cards"
+        );
+        assert!(markdown(&p, &ms).contains("`diskwarden run hf-cache`"));
+        // Nothing offered (tool missing) → no dead buttons.
+        assert!(!sugg(&page(&p, &[], None)).contains("data-cmd=\"terminal\""));
+        // A finished action is no longer pointed at.
+        p.actions_done.push(ActionDone {
+            id: "docker-build-cache".into(),
+            at: crate::util::ts(crate::util::now()),
+            exit: Some(0),
+            freed_bytes: 1,
+        });
+        assert!(!sugg(&page(&p, &ms, None)).contains("docker-build-cache"));
     }
 
     #[test]

@@ -16,6 +16,33 @@ static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;?]*[a-zA
 static SIZE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([\d.]+)\s*(TB|GB|MB|KB|kB|B)\b").unwrap());
 
+/// Where user tools (mo, brew, docker…) usually live. launchd jobs get exactly
+/// these as PATH; a Finder-launched app gets them appended to its own.
+pub fn tool_dirs() -> Vec<String> {
+    let home = dirs::home_dir().unwrap_or_default();
+    vec![
+        format!("{}/.local/bin", home.display()),
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+        "/usr/bin".into(),
+        "/bin".into(),
+    ]
+}
+
+/// `PATH` with any [`tool_dirs`] it lacks appended.
+pub fn path_with_tool_dirs(current: &str) -> String {
+    let mut dirs: Vec<String> = std::env::split_paths(current)
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty())
+        .collect();
+    for d in tool_dirs() {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs.join(":")
+}
+
 pub fn strip_ansi(s: &str) -> String {
     ANSI.replace_all(s, "").into_owned()
 }

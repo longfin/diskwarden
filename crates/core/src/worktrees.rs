@@ -76,6 +76,11 @@ impl Worktree {
         b
     }
 
+    /// A live agent session is working in it: never removed, even on request.
+    pub fn in_use(&self) -> bool {
+        matches!(self.locked, Some(Lock::Held { pid: Some(_) }))
+    }
+
     /// "repo/name" — enough to recognise it without the full path.
     pub fn name(&self) -> String {
         let repo = self.repo.file_name().unwrap_or_default().to_string_lossy();
@@ -484,6 +489,150 @@ pub fn remove(wt: &Worktree, min_idle_days: f64) -> Result<u64> {
     Ok(fresh.bytes)
 }
 
+/// Remove a held worktree on the user's say-so, keeping what can be kept:
+/// uncommitted changes (untracked files too) go to the repo's `git stash`, and
+/// commits no branch or remote has get a `diskwarden/<name>` branch. Refuses
+/// one a running session is using. Returns the bytes freed and what was kept.
+pub fn remove_anyway(wt: &Worktree) -> Result<(u64, Vec<String>)> {
+    let text = git(&wt.repo, &["worktree", "list", "--porcelain"])?;
+    let l = parse_porcelain(&text)
+        .into_iter()
+        .skip(1)
+        .find(|l| l.path == wt.path)
+        .with_context(|| format!("{} is no longer a worktree", wt.path.display()))?;
+    let fresh = inspect(&wt.repo, &l, wt.agent.clone(), &Sizes::default())?;
+    if fresh.in_use() {
+        bail!(
+            "{}: 실행 중인 세션이 사용 중이라 지우지 않아요",
+            fresh.name()
+        );
+    }
+    let path = &fresh.path;
+    if has_submodules(path) {
+        bail!(
+            "{}: 서브모듈이 있는 worktree는 지우지 않아요 (서브모듈 안의 커밋이 함께 사라질 수 있어요)",
+            fresh.name()
+        );
+    }
+    let dir = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut kept = vec![];
+    if fresh.dirty > 0 {
+        // Stashes live in the shared repo, so they outlive the worktree.
+        let msg = format!(
+            "diskwarden: {} ({})",
+            fresh.name(),
+            fresh.branch.as_deref().unwrap_or("detached")
+        );
+        let mut args = identity(path);
+        args.extend(["stash", "push", "--include-untracked", "-m", &msg]);
+        git(path, &args)?;
+        if !git(path, &["status", "--porcelain"])?.trim().is_empty() {
+            bail!(
+                "{}: stash 후에도 변경이 남아 있어 지우지 않아요",
+                fresh.name()
+            );
+        }
+        kept.push(format!("변경 {}개 → git stash (\"{msg}\")", fresh.dirty));
+    }
+    if fresh.branch.is_none() {
+        let only_here: usize = git(
+            path,
+            &[
+                "rev-list",
+                "--count",
+                "HEAD",
+                "--not",
+                "--branches",
+                "--remotes",
+            ],
+        )?
+        .trim()
+        .parse()
+        .unwrap_or(0);
+        if only_here > 0 {
+            let name = (0..)
+                .map(|n| match n {
+                    0 => format!("diskwarden/{dir}"),
+                    n => format!("diskwarden/{dir}-{n}"),
+                })
+                .find(|b| {
+                    git(
+                        path,
+                        &[
+                            "rev-parse",
+                            "--verify",
+                            "--quiet",
+                            &format!("refs/heads/{b}"),
+                        ],
+                    )
+                    .is_err()
+                })
+                .expect("a free branch name");
+            git(path, &["branch", &name, "HEAD"])?;
+            kept.push(format!("브랜치에 없던 커밋 {only_here}개 → 브랜치 {name}"));
+        }
+    }
+    let p = path.to_string_lossy();
+    if fresh.locked.is_some() {
+        git(&wt.repo, &["worktree", "unlock", &p])?;
+    }
+    // No --force: git still drops ignored files (builds, node_modules), but
+    // refuses if something wrote to the worktree after the stash above.
+    if let Err(e) = git(&wt.repo, &["worktree", "remove", &p]) {
+        if fresh.locked.is_some() {
+            let reason = l.locked.as_deref().unwrap_or("");
+            let _ = git(&wt.repo, &["worktree", "lock", "--reason", reason, &p]);
+        }
+        let changed = git(path, &["status", "--porcelain"]).is_ok_and(|s| !s.trim().is_empty());
+        return Err(if changed {
+            e.context(format!(
+                "{}: 정리 중에 다시 바뀌어서 지우지 않았어요",
+                fresh.name()
+            ))
+        } else {
+            e
+        });
+    }
+    Ok((fresh.bytes, kept))
+}
+
+/// A submodule was ever checked out here: its git data sits in this
+/// worktree's admin dir (`modules/`) or in the submodule's own `.git` inside
+/// the worktree, and removing the worktree (only possible with --force) would
+/// delete commits that exist nowhere else. Unsure → true.
+fn has_submodules(worktree: &Path) -> bool {
+    let Ok(admin) = git(worktree, &["rev-parse", "--absolute-git-dir"]) else {
+        return true;
+    };
+    if Path::new(admin.trim()).join("modules").exists() {
+        return true;
+    }
+    // -z: paths unquoted (non-ASCII ones are C-quoted otherwise).
+    let Ok(index) = git(worktree, &["ls-files", "--stage", "-z"]) else {
+        return true;
+    };
+    // Gitlinks (mode 160000) that are checked out; uninitialized ones are empty dirs.
+    index.split('\0').any(|l| {
+        l.starts_with("160000 ")
+            && l.split_once('\t')
+                .is_some_and(|(_, p)| worktree.join(p).join(".git").exists())
+    })
+}
+
+/// `-c user.*` for a stash commit when git has no identity configured.
+fn identity(dir: &Path) -> Vec<&'static str> {
+    if git(dir, &["config", "user.email"]).is_ok() {
+        vec![]
+    } else {
+        vec![
+            "-c",
+            "user.name=diskwarden",
+            "-c",
+            "user.email=diskwarden@localhost",
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,5 +800,30 @@ mod tests {
         assert!(!repo.join(".claude/worktrees/clean").exists());
         assert!(remove(get("dirty"), 0.0).is_err());
         assert!(repo.join(".claude/worktrees/dirty/new").exists());
+
+        // On request a held one goes too, with its work kept in the repo.
+        let d = repo.join(".claude/worktrees/dirty");
+        sh(&d, &["commit", "-qm", "local only", "--allow-empty"]);
+        std::fs::write(d.join("a"), "changed").unwrap();
+        // Ignored build output goes without --force.
+        std::fs::write(repo.join(".git/info/exclude"), "build/\n").unwrap();
+        std::fs::create_dir(d.join("build")).unwrap();
+        std::fs::write(d.join("build/out"), "x").unwrap();
+        // Submodule git data lives in the worktree's admin dir: refused, and
+        // refused before anything is stashed.
+        let modules = repo.join(".git/worktrees/dirty/modules");
+        std::fs::create_dir(&modules).unwrap();
+        assert!(remove_anyway(get("dirty")).is_err());
+        assert!(d.join("a").exists() && !repo.join(".git/refs/stash").exists());
+        std::fs::remove_dir(&modules).unwrap();
+        let (_, kept) = remove_anyway(get("dirty")).unwrap();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(!d.exists());
+        sh(&repo, &["rev-parse", "--verify", "refs/stash"]);
+        sh(
+            &repo,
+            &["rev-parse", "--verify", "refs/heads/diskwarden/dirty"],
+        );
+        sh(&repo, &["show", "stash@{0}^3:new"]); // the untracked file
     }
 }
