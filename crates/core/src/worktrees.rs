@@ -596,11 +596,26 @@ pub fn remove_anyway(wt: &Worktree) -> Result<(u64, Vec<String>)> {
     Ok((fresh.bytes, kept))
 }
 
-/// A submodule was ever checked out here. Its git directory lives in this
-/// worktree's admin dir, so removing the worktree (only possible with --force)
-/// would delete commits that exist nowhere else.
+/// A submodule was ever checked out here: its git data sits in this
+/// worktree's admin dir (`modules/`) or in the submodule's own `.git` inside
+/// the worktree, and removing the worktree (only possible with --force) would
+/// delete commits that exist nowhere else. Unsure → true.
 fn has_submodules(worktree: &Path) -> bool {
-    git_dir(worktree).is_some_and(|d| d.join("modules").exists())
+    let Ok(admin) = git(worktree, &["rev-parse", "--absolute-git-dir"]) else {
+        return true;
+    };
+    if Path::new(admin.trim()).join("modules").exists() {
+        return true;
+    }
+    let Ok(index) = git(worktree, &["ls-files", "--stage"]) else {
+        return true;
+    };
+    // Gitlinks (mode 160000) that are checked out; uninitialized ones are empty dirs.
+    index.lines().any(|l| {
+        l.starts_with("160000 ")
+            && l.split_once('\t')
+                .is_some_and(|(_, p)| worktree.join(p).join(".git").exists())
+    })
 }
 
 /// `-c user.*` for a stash commit when git has no identity configured.
