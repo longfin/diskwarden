@@ -88,7 +88,7 @@ To have Claude Code, Codex or another coding agent install diskwarden, give it t
 You are installing diskwarden for the person you are working with. Follow these steps in order. Run each check and stop on the first failure: tell the person what failed and what they can do, and don't work around it.
 
 **Ground rules**
-- Install only. Run no `mo` command except `mo --version`, and none of `diskwarden approve`, `run`, `worktrees --clean` or `tick --force`. These delete files or spend the person's Claude usage, and the person decides that from the review window.
+- Install only. Run no `mo` command except `mo --version`, and none of `diskwarden approve`, `run`, `reject`, `worktrees --clean` or `tick` (with or without `--force`). These delete files, change proposals, or spend the person's Claude usage, and the person decides that from the review window.
 - Don't use `sudo` and don't change system settings. Before installing anything outside this repository (Rust, Xcode Command Line Tools, Mole, Linux packages), ask the person first.
 - Leave the config at its defaults unless the person asks for a change. Never set `auto_execute = true` on your own.
 
@@ -98,7 +98,8 @@ You are installing diskwarden for the person you are working with. Follow these 
 - Anything else: stop. Windows is untested and Mole's Windows CLI is separate.
 
 **2. Check the prerequisites.**
-- macOS only: `xcode-select -p`. If it fails, ask the person to run `xcode-select --install`; git and the Rust linker need it.
+- macOS: `xcode-select -p`. If it fails, ask the person to run `xcode-select --install`; git and the Rust linker need it.
+- Linux: `cc --version`. The Rust linker needs a C toolchain; the package line in step 4 includes `build-essential`.
 - `cargo --version`. If it is missing, ask the person to install Rust from https://rustup.rs.
 - `mo --version`. diskwarden can't scan without Mole, so if it is missing, stop until it is installed. On macOS, ask before running `brew install tw93/tap/mole`. Elsewhere, point the person to https://github.com/tw93/Mole.
 - `claude --version`. This one is optional: without it diskwarden judges plans with built-in rules. If it is missing, mention this and continue.
@@ -109,7 +110,7 @@ git clone https://github.com/longfin/diskwarden.git
 cd diskwarden
 ```
 
-**4. Build and register.** Before you start, tell the person on macOS: the first scan can start as soon as the app is registered. Until they grant Full Disk Access (step 6), macOS may ask whether diskwarden can access "data from other apps". Allowing or denying is safe; the scan only reads.
+**4. Build and register.** Before you start, tell the person: the first scan can start as soon as diskwarden is registered. On macOS, until they grant Full Disk Access (step 6), macOS may ask whether diskwarden can access "data from other apps". Allowing or denying is safe; the scan only reads.
 
 On macOS:
 ```bash
@@ -123,22 +124,22 @@ ln -sf ~/Applications/diskwarden.app/Contents/MacOS/diskwarden ~/.local/bin/disk
 
 On Linux:
 ```bash
-sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev   # ask first; Debian/Ubuntu names
+sudo apt-get update && sudo apt-get install -y build-essential libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev   # ask first; Debian/Ubuntu names
 cargo install --path crates/cli --locked
 diskwarden install
 ```
 - The `apt-get` line is the one exception to the no-`sudo` rule, and only with the person's OK.
 - Without those packages, or for a CLI-only setup, use `cargo install --path crates/cli --locked --no-default-features`. It has no tray, notifications or review window.
 
-**5. Verify.** Run `diskwarden status`. It prints one line with `scheduler: … · tray: …`. Expect:
+**5. Verify.** Run `diskwarden status`. One of the lines it prints contains `scheduler: … · tray: …`. Expect:
 - `scheduler: installed`
 - `tray: running`, on macOS GUI builds. It may take a few seconds after install. On Linux, `tray: not running` is expected until the next login, because the tray is set to autostart then.
 
-On macOS a fresh install usually scans once right away. On Linux the first tick runs about two minutes after boot, then every 15 minutes. Scans delete nothing. With the `claude` CLI, a scan may spend a small amount of the person's Claude usage.
+A fresh install usually scans once right away, on both platforms, then ticks every 15 minutes. Scans delete nothing. With the `claude` CLI, a scan may spend a small amount of the person's Claude usage.
 
 **6. Hand over to the person.** Tell them:
 - On macOS, they must grant Full Disk Access themselves: System Settings › Privacy & Security › Full Disk Access › add `~/Applications/diskwarden.app`. Without it, macOS asks about "data from other apps" on every scan. You cannot do this step for them.
-- diskwarden now checks the disk every 15 minutes. When cleanup is worth doing, it sends a notification. Clicking it opens the review window, where they choose what to run.
+- diskwarden now checks the disk every 15 minutes. When cleanup is worth doing, it sends a notification. On macOS, clicking it opens the review window, where they choose what to run. On Linux the notification can't be clicked yet: open the window from the tray menu (검토 창 열기) or with `diskwarden ui`.
 - `diskwarden uninstall` removes the scheduled jobs. On macOS, the app is in `~/Applications/diskwarden.app`.
 
 ## CLI
