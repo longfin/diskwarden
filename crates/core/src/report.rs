@@ -364,7 +364,7 @@ function wtRecount(){ heldRecount(); const rows=$$('#wt-safe .act'), t=$('#wt-to
   if(!t) return; if(!rows.length){ t.closest('.plan-head').innerHTML='<div class=dim>지울 수 있는 worktree를 모두 정리했어요.</div>'; return; }
   t.textContent=fmtGB(rows.reduce((s,r)=>s+(+r.dataset.bytes),0)); c.textContent=rows.length; }
 function heldRecount(){ const box=$('.wt-held'); if(!box) return; const rows=$$('.wt-held .act');
-  if(!rows.length){ box.remove(); return; }
+  if(!rows.length){ box.remove(); const h=$('#wts .plan-head'); if(h&&!$('#wt-total')) h.innerHTML='<div class=dim>정리할 worktree가 더 없어요.</div>'; return; }
   $('#held-count').textContent=rows.length; $('#held-total').textContent=fmtGB(rows.reduce((s,r)=>s+(+r.dataset.bytes),0)); }
 __ms.wts=html=>{ const box=$('#wts'); if(!box) return; box.innerHTML=html;
   $$('#wt-safe .act').forEach(row=>{ const b=$('button[data-cmd=rmwt]',row), label=b.textContent;
