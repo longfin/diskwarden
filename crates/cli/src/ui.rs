@@ -351,6 +351,27 @@ fn handle(
                 }
                 "approve" => {
                     let mut p = s.get(&pid)?;
+                    // The page hid the box if the Trash was empty when it was
+                    // drawn; check again now, before anything is deleted.
+                    if id != "ack"
+                        && report::needs_ack(&p.judgment, diskwarden_core::probe::trash_empty())
+                    {
+                        reply(
+                            false,
+                            "휴지통에 다시 항목이 생겼어요 — 위험 항목을 확인하고 다시 실행하세요"
+                                .into(),
+                            None,
+                        );
+                        thread::sleep(Duration::from_millis(1500));
+                        let _ = proxy.send_event(Ev::Done {
+                            req: 0,
+                            ok: false,
+                            text: String::new(),
+                            freed: None,
+                            reload: true,
+                        });
+                        return Ok(());
+                    }
                     let ok = s.execute(&mut p, "ui")?;
                     let text = match p.status {
                         Status::Done => format!(

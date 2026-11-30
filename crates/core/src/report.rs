@@ -3,7 +3,7 @@
 //! `window.ipc.postMessage({cmd, id})`; Rust answers with `__ms.done(...)`.
 use crate::actions::{Match, Risk, display, find, opener};
 use crate::disk::Growth;
-use crate::judge::{Severity, Verdict, review_item};
+use crate::judge::{Judgment, Severity, Verdict, review_item};
 use crate::util::gb;
 use crate::warden::{ActionDone, Proposal, Status, verdict_str};
 use crate::worktrees::{ID_PREFIX, Lock, Worktree};
@@ -24,6 +24,30 @@ pub struct Live {
 /// A scan-time risk that no longer applies, judged against the disk now.
 fn resolved(item: &str, live: Option<&Live>) -> bool {
     live.is_some_and(|l| l.trash_empty) && item.to_lowercase().starts_with("trash")
+}
+
+/// Held only for high risks that have since gone away (e.g. Trash already
+/// emptied): no longer needs the "I checked the risks" box.
+fn cleared(j: &Judgment, live: Option<&Live>) -> bool {
+    let mut high = j
+        .risks
+        .iter()
+        .filter(|r| r.severity == Severity::High)
+        .peekable();
+    j.verdict == Verdict::Hold && high.peek().is_some() && high.all(|r| resolved(&r.item, live))
+}
+
+/// Whether approving needs the "I checked the risks" box, judged on the Trash
+/// as it is now: the page may have been rendered before something was trashed.
+pub fn needs_ack(j: &Judgment, trash_empty: bool) -> bool {
+    let live = Live {
+        free: 0,
+        trend: None,
+        worktrees: None,
+        trash_empty,
+        full_disk_access: None,
+    };
+    j.verdict == Verdict::Hold && !cleared(j, Some(&live))
 }
 
 /// The 24h free-space trend in words.
@@ -355,7 +379,7 @@ $$('[data-cmd=open-fda]').forEach(b=>b.onclick=()=>send('open-fda','',(ok,t)=>to
 const rescan=$('#rescan'); if(rescan) rescan.onclick=()=>{ rescan.textContent='스캔 중… (몇 분 걸려요)'; send('rescan','',(ok,t)=>{ rescan.textContent='다시 스캔'; toast(t); }); };
 const ack=$('#ack'), approve=$('#approve');
 if(ack&&approve){ approve.dataset.locked='1'; approve.disabled=true; ack.onchange=()=>{ approve.disabled=!ack.checked; approve.dataset.locked=ack.checked?'':'1'; }; }
-if(approve){ const label=approve.textContent; approve.onclick=()=>arm(approve,label,()=>{ approve.textContent='재검증 후 실행 중…'; send('approve','',(ok,t)=>{ approve.textContent=label; toast(t); }); }); }
+if(approve){ const label=approve.textContent; approve.onclick=()=>arm(approve,label,()=>{ approve.textContent='재검증 후 실행 중…'; send('approve',ack&&ack.checked?'ack':'',(ok,t)=>{ approve.textContent=label; toast(t); }); }); }
 const reject=$('#reject'); if(reject) reject.onclick=()=>send('reject','',(ok,t)=>toast(t));
 // After approve/reject the window reloads this page from Rust with the new status.
 // Every load (first open, or a reload after rescan/approve/reject) asks for the
@@ -576,16 +600,7 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
             )
         })
         .collect();
-    // Held only for high risks that have since gone away (e.g. Trash already
-    // emptied): no longer needs the "I checked the risks" box.
-    let high: Vec<_> = j
-        .risks
-        .iter()
-        .filter(|r| r.severity == Severity::High)
-        .collect();
-    let cleared = j.verdict == Verdict::Hold
-        && !high.is_empty()
-        && high.iter().all(|r| resolved(&r.item, live));
+    let cleared = cleared(j, live);
     let plan_actions = if p.status == Status::Pending {
         let hold = j.verdict == Verdict::Hold && !cleared;
         format!(
@@ -791,6 +806,9 @@ mod tests {
             !empty.contains(r#"id="ack""#),
             "no ack box once the only high risk is gone"
         );
+        // Approving re-checks the Trash as it is then, not as it was drawn.
+        assert!(!needs_ack(&p.judgment, true));
+        assert!(needs_ack(&p.judgment, false));
         assert!(
             empty.contains("data-cmd=open-fda"),
             "no FDA → says how to grant it"
