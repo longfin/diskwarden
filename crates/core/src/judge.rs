@@ -81,7 +81,8 @@ and nothing you write is ever executed.
 ## Input
 The JSON at the end has two parts:
 - `disk`: `free` and `total` in bytes, and optionally `growth`
-  (`consumed_per_day_gb`, positive when the disk is filling up, and `days_to_full`).
+  (`window_hours`, `consumed_per_day_gb`, positive when the disk is filling up,
+  and `days_to_full`, present only while it is filling up).
 - `mole_plan`: a digest of `mo clean --dry-run` from the Mole cleaner.
   - `sections[].entries[]`: what `mo clean` WILL delete if approved, each with
     `what` (Mole's label) and `bytes`. Only each section's largest entries are
@@ -113,8 +114,8 @@ Return a JSON object matching the schema. Write all prose (`summary_ko`, `why`,
 2. `verdict`: "hold" if any risk is "high", otherwise "approve". Plans made of
    caches, logs and build outputs should be approved even when large.
 3. `summary_ko`: 3–5 sentences for the user: how much the plan frees, which
-   entries are the biggest, and anything to watch out for. When there is
-   growth data, say how soon the disk fills up. On a hold, say what the user
+   entries are the biggest, and anything to watch out for. When
+   `days_to_full` is given, say how soon the disk fills up. On a hold, say what the user
    can do themselves (e.g. check the Trash first); do not suggest dropping
    entries from the plan, since Mole cannot.
 4. `manual_suggestions`: steps a person could take for the `review_only`
