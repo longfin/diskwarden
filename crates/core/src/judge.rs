@@ -269,21 +269,28 @@ fn head(s: &str) -> String {
 /// and take that item's size; unmatched suggestions get no size at all.
 pub fn ground_sizes(j: &mut Judgment, d: &Digest) {
     for s in &mut j.manual_suggestions {
-        let title = s.title.to_lowercase();
-        s.est_gb = d
-            .review_only
-            .iter()
-            .filter_map(|r| {
-                let name = r.what.split('·').next().unwrap_or(&r.what).to_lowercase();
-                let score = name
-                    .split_whitespace()
-                    .filter(|w| w.len() >= 3 && title.contains(*w))
-                    .count();
-                (score > 0).then_some((score, r.bytes))
-            })
-            .max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
-            .map(|(_, bytes)| (bytes / 1e7).round() / 100.0);
+        s.est_gb = review_item(&s.title, d).map(|i| (d.review_only[i].bytes / 1e7).round() / 100.0);
     }
+}
+
+/// The review-only item (index into `d.review_only`) a suggestion is about:
+/// the one whose name words its title mentions most (ties → larger item).
+/// Sizes and the page's buttons hang off this, never off the LLM's text.
+pub fn review_item(title: &str, d: &Digest) -> Option<usize> {
+    let title = title.to_lowercase();
+    d.review_only
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            let name = r.what.split('·').next().unwrap_or(&r.what).to_lowercase();
+            let score = name
+                .split_whitespace()
+                .filter(|w| w.len() >= 3 && title.contains(*w))
+                .count();
+            (score > 0).then_some((score, r.bytes, i))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
+        .map(|(_, _, i)| i)
 }
 
 /// Hard rules win: rule risks are merged at their own severity (replacing the

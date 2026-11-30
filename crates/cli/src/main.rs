@@ -19,8 +19,10 @@ mod ui;
     about = "Resident disk-hygiene agent on top of Mole"
 )]
 struct Cli {
+    /// Without one: inside diskwarden.app, start the tray (or open the review
+    /// window if the tray is already running); otherwise print help.
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Subcommand)]
@@ -102,11 +104,14 @@ enum Cmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     #[cfg(all(feature = "gui", target_os = "macos"))]
-    if !matches!(cli.cmd, Cmd::Notify { .. }) {
+    if !matches!(cli.cmd, Some(Cmd::Notify { .. })) {
         diskwarden_core::notify::set_handler(post_clickable);
     }
     let s = Warden::from_env()?;
-    match cli.cmd {
+    let Some(cmd) = cli.cmd else {
+        return launched_without_command(s);
+    };
+    match cmd {
         Cmd::Tick { force } => match s.tick(force)? {
             TickOutcome::Quiet => {}
             TickOutcome::Proposed(p) => print!("{}", report::markdown(&p, &s.actions_for(&p))),
@@ -197,6 +202,26 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// Double-clicking diskwarden.app (or `open -a diskwarden`) runs the binary
+/// with no arguments.
+fn launched_without_command(s: Warden) -> Result<()> {
+    #[cfg(feature = "gui")]
+    if in_app_bundle() {
+        if !s.tray_running() {
+            return tray::run(s);
+        }
+        // Already in the menu bar: show what it has instead.
+        return match s.pending().or_else(|| s.all().into_iter().next()) {
+            Some(p) => ui::run(s, &p.id),
+            None => Ok(()),
+        };
+    }
+    let _ = s;
+    use clap::CommandFactory;
+    Cli::command().print_help()?;
+    Ok(())
+}
+
 /// Notification handler: `osascript` notifications open Script Editor when
 /// clicked, so post ours from a detached `diskwarden notify`, which waits for
 /// the click (the caller, e.g. a scheduled `tick`, must not) and then opens
@@ -218,6 +243,12 @@ fn post_clickable(title: &str, body: &str, open: Option<&str>) {
     if spawned.is_err() {
         diskwarden_core::notify::plain(title, body);
     }
+}
+
+/// Running from `diskwarden.app/Contents/MacOS/`.
+#[cfg(feature = "gui")]
+fn in_app_bundle() -> bool {
+    std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"))
 }
 
 fn run_action(s: &Warden, id: &str, yes: bool) -> Result<()> {

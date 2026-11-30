@@ -58,6 +58,19 @@ cargo install --path crates/cli                          # GUI(트레이·검토
 cargo install --path crates/cli --no-default-features    # 헤드리스(CLI만)
 diskwarden install    # tick(15분) + 로그인 시 tray 등록 · uninstall로 해제
 ```
+macOS 앱 번들(메뉴 막대 전용, Dock 아이콘 없음):
+```bash
+scripts/bundle-macos.sh             # → target/release/diskwarden.app (ad-hoc 서명)
+scripts/bundle-macos.sh --install   # ~/Applications에 복사 + launchd가 앱 안의 바이너리를 쓰도록 재등록
+```
+앱 안의 바이너리가 곧 CLI다(`…/diskwarden.app/Contents/MacOS/diskwarden`). 앱을 더블클릭하면 트레이를 띄우고, 이미 떠 있으면 검토 창을 연다. 앱으로 실행하면 알림이 Terminal 대신 diskwarden 이름으로 뜬다. 배포용 서명은 `SIGN_IDENTITY="Developer ID Application: …"`. 아이콘 원본은 `packaging/macos/icon.svg`, `scripts/make-icon.sh`로 `.icns` 재생성.
+
+**권한 창이 반복해서 뜰 때.** Mole 스캔은 다른 앱의 데이터(`~/Library/Containers`)를 읽기 때문에, 권한이 없으면 macOS가 스캔할 때마다 “다른 앱의 데이터에 접근” 창을 띄운다. 한 번만 해 두면 된다:
+
+1. `scripts/make-signing-identity.sh` — 로그인 키체인에 로컬 서명 인증서(“diskwarden local”)를 만든다. 이후 번들은 이걸로 서명돼서 다시 빌드해도 macOS가 같은 앱으로 알아본다(ad-hoc 서명은 빌드마다 새 앱 취급이라 허용한 권한이 사라진다).
+2. `scripts/bundle-macos.sh --install`
+3. 시스템 설정 › 개인정보 보호 및 보안 › **전체 디스크 접근 권한**에 `~/Applications/diskwarden.app` 추가. 검토 창에도 권한이 없으면 안내와 “설정 열기” 버튼이 뜬다.
+
 요구 사항: Mole (`brew install tw93/tap/mole` 등), 선택: Claude Code CLI(`claude`) 로그인 — 없으면 규칙 기반 판단.
 
 ## CLI
@@ -105,11 +118,11 @@ crates/cli    diskwarden 바이너리
 | 빌드/clippy | ✅ | ✅ (cross-check) | CI |
 | tick·판단·제안 | ✅ 실측 | ❌ 미실행 | ❌ 미실행 |
 | 검토 창 | ✅ 렌더링 확인 | 미검증 (WebView2) | 미검증 (WebKitGTK) |
-| 클릭 가능한 알림 | mac-notification-sys (앱 번들 없이 Terminal 신원 차용) | TODO | TODO |
+| 클릭 가능한 알림 | mac-notification-sys (`diskwarden.app`이면 자체 신원, 맨 바이너리면 Terminal 신원 차용) | TODO | TODO |
 | 스케줄러/자동 시작 | launchd ✅ | schtasks (미검증) | systemd + autostart (미검증) |
 
 ## 알려진 한계 / 다음
-- `.app` 번들 + 서명이 없어 알림이 Terminal 아이콘으로 뜬다 → `cargo-packager`로 번들링.
+- 앱은 ad-hoc 또는 로컬 인증서 서명이라 다른 Mac에 배포하려면 Developer ID 서명 + 공증이 필요하다. 자동 업데이트 없음.
 - `mo clean`은 섹션 선택 불가 → 전체 실행/보류만 (Mole에 기여 후보).
 - dry-run 사람용 출력 파싱 → Mole 버전 변화에 취약(드리프트 감지는 있음).
 - LLM은 Claude Code CLI 경유만. API 키 직접 호출은 TODO.

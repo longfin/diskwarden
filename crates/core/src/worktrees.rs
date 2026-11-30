@@ -76,6 +76,11 @@ impl Worktree {
         b
     }
 
+    /// A live agent session is working in it: never removed, even on request.
+    pub fn in_use(&self) -> bool {
+        matches!(self.locked, Some(Lock::Held { pid: Some(_) }))
+    }
+
     /// "repo/name" — enough to recognise it without the full path.
     pub fn name(&self) -> String {
         let repo = self.repo.file_name().unwrap_or_default().to_string_lossy();
@@ -484,6 +489,109 @@ pub fn remove(wt: &Worktree, min_idle_days: f64) -> Result<u64> {
     Ok(fresh.bytes)
 }
 
+/// Remove a held worktree on the user's say-so, keeping what can be kept:
+/// uncommitted changes (untracked files too) go to the repo's `git stash`, and
+/// commits no branch or remote has get a `diskwarden/<name>` branch. Refuses
+/// one a running session is using. Returns the bytes freed and what was kept.
+pub fn remove_anyway(wt: &Worktree) -> Result<(u64, Vec<String>)> {
+    let text = git(&wt.repo, &["worktree", "list", "--porcelain"])?;
+    let l = parse_porcelain(&text)
+        .into_iter()
+        .skip(1)
+        .find(|l| l.path == wt.path)
+        .with_context(|| format!("{} is no longer a worktree", wt.path.display()))?;
+    let fresh = inspect(&wt.repo, &l, wt.agent.clone(), &Sizes::default())?;
+    if fresh.in_use() {
+        bail!(
+            "{}: 실행 중인 세션이 사용 중이라 지우지 않아요",
+            fresh.name()
+        );
+    }
+    let path = &fresh.path;
+    let dir = path.file_name().unwrap_or_default().to_string_lossy();
+    let mut kept = vec![];
+    if fresh.dirty > 0 {
+        // Stashes live in the shared repo, so they outlive the worktree.
+        let msg = format!(
+            "diskwarden: {} ({})",
+            fresh.name(),
+            fresh.branch.as_deref().unwrap_or("detached")
+        );
+        let mut args = identity(path);
+        args.extend(["stash", "push", "--include-untracked", "-m", &msg]);
+        git(path, &args)?;
+        if !git(path, &["status", "--porcelain"])?.trim().is_empty() {
+            bail!(
+                "{}: stash 후에도 변경이 남아 있어 지우지 않아요",
+                fresh.name()
+            );
+        }
+        kept.push(format!("변경 {}개 → git stash (\"{msg}\")", fresh.dirty));
+    }
+    if fresh.branch.is_none() {
+        let only_here: usize = git(
+            path,
+            &[
+                "rev-list",
+                "--count",
+                "HEAD",
+                "--not",
+                "--branches",
+                "--remotes",
+            ],
+        )?
+        .trim()
+        .parse()
+        .unwrap_or(0);
+        if only_here > 0 {
+            let name = (0..)
+                .map(|n| match n {
+                    0 => format!("diskwarden/{dir}"),
+                    n => format!("diskwarden/{dir}-{n}"),
+                })
+                .find(|b| {
+                    git(
+                        path,
+                        &[
+                            "rev-parse",
+                            "--verify",
+                            "--quiet",
+                            &format!("refs/heads/{b}"),
+                        ],
+                    )
+                    .is_err()
+                })
+                .expect("a free branch name");
+            git(path, &["branch", &name, "HEAD"])?;
+            kept.push(format!("브랜치에 없던 커밋 {only_here}개 → 브랜치 {name}"));
+        }
+    }
+    if fresh.locked.is_some() {
+        git(&wt.repo, &["worktree", "unlock", &path.to_string_lossy()])?;
+    }
+    // Everything worth keeping is saved; what's left is ignored files (builds,
+    // node_modules), which need --force to drop.
+    git(
+        &wt.repo,
+        &["worktree", "remove", "--force", &path.to_string_lossy()],
+    )?;
+    Ok((fresh.bytes, kept))
+}
+
+/// `-c user.*` for a stash commit when git has no identity configured.
+fn identity(dir: &Path) -> Vec<&'static str> {
+    if git(dir, &["config", "user.email"]).is_ok() {
+        vec![]
+    } else {
+        vec![
+            "-c",
+            "user.name=diskwarden",
+            "-c",
+            "user.email=diskwarden@localhost",
+        ]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -651,5 +759,19 @@ mod tests {
         assert!(!repo.join(".claude/worktrees/clean").exists());
         assert!(remove(get("dirty"), 0.0).is_err());
         assert!(repo.join(".claude/worktrees/dirty/new").exists());
+
+        // On request a held one goes too, with its work kept in the repo.
+        let d = repo.join(".claude/worktrees/dirty");
+        sh(&d, &["commit", "-qm", "local only", "--allow-empty"]);
+        std::fs::write(d.join("a"), "changed").unwrap();
+        let (_, kept) = remove_anyway(get("dirty")).unwrap();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(!d.exists());
+        sh(&repo, &["rev-parse", "--verify", "refs/stash"]);
+        sh(
+            &repo,
+            &["rev-parse", "--verify", "refs/heads/diskwarden/dirty"],
+        );
+        sh(&repo, &["show", "stash@{0}^3:new"]); // the untracked file
     }
 }

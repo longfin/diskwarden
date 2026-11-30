@@ -3,7 +3,8 @@
 //! Runs as its own short-lived process (`diskwarden ui <id>`) so it never
 //! competes with the tray for the main-thread event loop. The page can only
 //! ask for: preview/run of a catalog action relevant to this proposal, opening
-//! an interactive action in a terminal, approving or rejecting the proposal.
+//! an interactive action in a terminal, showing a review-only item's folder or
+//! app, approving or rejecting the proposal.
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -203,6 +204,8 @@ fn render(s: &Warden, pid: &str, found: &Found) -> Result<String> {
             free,
             trend: s.trend(),
             worktrees,
+            trash_empty: diskwarden_core::probe::trash_empty(),
+            full_disk_access: diskwarden_core::probe::full_disk_access(),
         });
     Ok(report::page(&p, &s.offered(&p), live.as_ref()))
 }
@@ -295,6 +298,30 @@ fn handle(
                         }
                     }
                 }
+                "rmwt-anyway" => {
+                    let wt = take_found(&found, |w| w.path.to_string_lossy() == id)
+                        .into_iter()
+                        .next()
+                        .context("not in the list this window found")?;
+                    match s.remove_worktree_anyway(&wt, Some(&pid)) {
+                        Ok((b, kept)) => {
+                            let kept = if kept.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · 보관: {}", kept.join(", "))
+                            };
+                            reply(
+                                true,
+                                format!("삭제: {}{kept}", wt.name()),
+                                Some(gb(b as f64)),
+                            )
+                        }
+                        Err(e) => {
+                            put_back(&found, vec![wt]);
+                            reply(false, format!("삭제 안 함 — {e:#}"), None);
+                        }
+                    }
+                }
                 "rmwt-all" => {
                     let min = s.cfg.worktrees.min_idle_days;
                     let todo = take_found(&found, |w| w.blockers(min).is_empty());
@@ -357,6 +384,34 @@ fn handle(
                     });
                 }
                 "probe" => reprobe(&s, &pid, &proxy),
+                // Show a review-only item's folder / owning app. What opens is
+                // worked out here from Mole's line; the page only names the item.
+                "open-item" => {
+                    let p = s.get(&pid)?;
+                    let item = id
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| p.digest.review_only.get(i))
+                        .context("no such review item")?;
+                    let o = actions::opener(&item.what).context("nothing to open for it")?;
+                    let ok = o.command().status()?.success();
+                    let text = if ok {
+                        "열었어요"
+                    } else {
+                        "열지 못했어요"
+                    };
+                    reply(ok, text.into(), None);
+                }
+                "open-fda" => {
+                    std::process::Command::new("open")
+                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")
+                        .status()?;
+                    reply(
+                        true,
+                        "목록에 없으면 + 로 ~/Applications/diskwarden.app 을 추가하세요".into(),
+                        None,
+                    );
+                }
                 "rescan" => {
                     let text = match s.tick(true)? {
                         TickOutcome::Proposed(p) | TickOutcome::AutoExecuted(p) => {

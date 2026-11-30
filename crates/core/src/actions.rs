@@ -279,10 +279,7 @@ pub fn relevant(d: &Digest, available: impl Fn(&str) -> bool) -> Vec<Match> {
         .filter_map(|a| {
             let hit = lines
                 .iter()
-                .filter(|(text, _)| {
-                    let t = text.to_lowercase();
-                    a.detect.iter().any(|k| t.contains(k))
-                })
+                .filter(|(text, _)| a.handles(text))
                 .max_by(|x, y| x.1.total_cmp(&y.1))?;
             available(a.tool).then(|| Match {
                 action: a,
@@ -292,6 +289,73 @@ pub fn relevant(d: &Digest, available: impl Fn(&str) -> bool) -> Vec<Match> {
             })
         })
         .collect()
+}
+
+impl Action {
+    /// Whether this action handles the thing a Mole line is about.
+    pub fn handles(&self, mole_line: &str) -> bool {
+        let t = mole_line.to_lowercase();
+        self.detect.iter().any(|k| t.contains(k))
+    }
+}
+
+/// Something a person can open to deal with a review-only item by hand.
+/// Derived from Mole's line and a fixed table, never from LLM text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opener {
+    /// The app that owns the data (its files shouldn't be touched directly).
+    App(&'static str),
+    /// The directory Mole reported, in the file manager.
+    Dir(PathBuf),
+}
+
+/// Review-only name prefix -> owning app (macOS).
+const OWNING_APPS: &[(&str, &str)] = &[("mail data", "Mail")];
+
+/// The home-relative directory at the end of a review-only line
+/// (`Lima data · 15.97GB · ~/.lima` → `.lima`).
+pub fn review_dir(what: &str) -> Option<&str> {
+    let rest = what.rsplit('·').next()?.trim().strip_prefix("~/")?;
+    let plain = !rest.is_empty() && !rest.split('/').any(|c| c == ".." || c.is_empty());
+    plain.then_some(rest)
+}
+
+pub fn opener(what: &str) -> Option<Opener> {
+    let lower = what.to_lowercase();
+    if cfg!(target_os = "macos")
+        && let Some((_, app)) = OWNING_APPS.iter().find(|(k, _)| lower.starts_with(k))
+    {
+        return Some(Opener::App(app));
+    }
+    let dir = dirs::home_dir()?.join(review_dir(what)?);
+    dir.is_dir().then_some(Opener::Dir(dir))
+}
+
+impl Opener {
+    pub fn label(&self) -> String {
+        match self {
+            Opener::App(app) => format!("{app} 앱 열기"),
+            Opener::Dir(_) if cfg!(target_os = "macos") => "Finder에서 보기".into(),
+            Opener::Dir(_) => "폴더 열기".into(),
+        }
+    }
+
+    /// Opens a window; changes nothing on disk.
+    pub fn command(&self) -> Command {
+        let prog = if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        };
+        let mut c = Command::new(prog);
+        match self {
+            Opener::App(app) => c.args(["-a", app]),
+            Opener::Dir(dir) => c.arg(dir),
+        };
+        c
+    }
 }
 
 pub fn expand(arg: &str) -> String {
@@ -373,6 +437,26 @@ mod tests {
                 .iter()
                 .any(|i| i.starts_with("docker"))
         );
+    }
+
+    #[test]
+    fn openers_come_from_moles_line() {
+        assert_eq!(
+            review_dir("Hugging Face cache · 42.48GB · ~/.cache/huggingface"),
+            Some(".cache/huggingface")
+        );
+        assert_eq!(review_dir("Docker storage · Images 12.56GB"), None);
+        assert_eq!(review_dir("x · ~/../etc"), None, "stays inside home");
+        assert_eq!(review_dir("x · ~/"), None);
+        assert_eq!(opener("Nope · 1GB · ~/no/such/dir/here"), None);
+        if cfg!(target_os = "macos") {
+            // The app, not its files: Mail's store shouldn't be edited by hand.
+            let mail = opener("Mail data · 19.79GB · ~/Library/Mail").unwrap();
+            assert_eq!(mail, Opener::App("Mail"));
+            assert_eq!(mail.label(), "Mail 앱 열기");
+        }
+        let hf = find("hf-cache").unwrap();
+        assert!(hf.handles("Hugging Face cache · 3.92GB") && !hf.handles("Lima data"));
     }
 
     #[test]

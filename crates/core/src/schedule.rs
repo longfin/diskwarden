@@ -97,12 +97,33 @@ mod imp {
         let p = plist(label);
         std::fs::create_dir_all(p.parent().unwrap())?;
         std::fs::write(&p, body)?;
+        let target = format!("{}/{label}", domain());
         let _ = Command::new("launchctl")
-            .args(["bootout", &format!("{}/{label}", domain())])
+            .args(["bootout", &target])
             .output();
-        run(Command::new("launchctl")
-            .args(["bootstrap", &domain()])
-            .arg(&p))?;
+        // bootout returns before a running job (the tray) has exited, and
+        // bootstrapping meanwhile fails with "5: Input/output error".
+        for _ in 0..50 {
+            let loaded = Command::new("launchctl")
+                .args(["print", &target])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !loaded {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let mut last = Ok(());
+        for _ in 0..3 {
+            last = run(Command::new("launchctl")
+                .args(["bootstrap", &domain()])
+                .arg(&p));
+            if last.is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        last?;
         Ok(p.display().to_string())
     }
 
