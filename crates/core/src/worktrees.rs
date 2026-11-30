@@ -508,6 +508,12 @@ pub fn remove_anyway(wt: &Worktree) -> Result<(u64, Vec<String>)> {
         );
     }
     let path = &fresh.path;
+    if has_submodules(path) {
+        bail!(
+            "{}: 서브모듈이 있는 worktree는 지우지 않아요 (서브모듈 안의 커밋이 함께 사라질 수 있어요)",
+            fresh.name()
+        );
+    }
     let dir = path.file_name().unwrap_or_default().to_string_lossy();
     let mut kept = vec![];
     if fresh.dirty > 0 {
@@ -571,15 +577,8 @@ pub fn remove_anyway(wt: &Worktree) -> Result<(u64, Vec<String>)> {
         git(&wt.repo, &["worktree", "unlock", &p])?;
     }
     // No --force: git still drops ignored files (builds, node_modules), but
-    // refuses if something wrote to the worktree after the stash above. Git
-    // can't remove one with checked-out submodules at all without it, so only
-    // there it's forced (the stash and branch above already ran).
-    let mut args = vec!["worktree", "remove"];
-    if has_submodules(path) {
-        args.push("--force");
-    }
-    args.push(&p);
-    if let Err(e) = git(&wt.repo, &args) {
+    // refuses if something wrote to the worktree after the stash above.
+    if let Err(e) = git(&wt.repo, &["worktree", "remove", &p]) {
         if fresh.locked.is_some() {
             let reason = l.locked.as_deref().unwrap_or("");
             let _ = git(&wt.repo, &["worktree", "lock", "--reason", reason, &p]);
@@ -597,11 +596,11 @@ pub fn remove_anyway(wt: &Worktree) -> Result<(u64, Vec<String>)> {
     Ok((fresh.bytes, kept))
 }
 
-/// A submodule is checked out here (`git submodule status` marks the ones
-/// that aren't with a leading `-`).
+/// A submodule was ever checked out here. Its git directory lives in this
+/// worktree's admin dir, so removing the worktree (only possible with --force)
+/// would delete commits that exist nowhere else.
 fn has_submodules(worktree: &Path) -> bool {
-    git(worktree, &["submodule", "status"])
-        .is_ok_and(|out| out.lines().any(|l| !l.is_empty() && !l.starts_with('-')))
+    git_dir(worktree).is_some_and(|d| d.join("modules").exists())
 }
 
 /// `-c user.*` for a stash commit when git has no identity configured.
@@ -794,6 +793,13 @@ mod tests {
         std::fs::write(repo.join(".git/info/exclude"), "build/\n").unwrap();
         std::fs::create_dir(d.join("build")).unwrap();
         std::fs::write(d.join("build/out"), "x").unwrap();
+        // Submodule git data lives in the worktree's admin dir: refused, and
+        // refused before anything is stashed.
+        let modules = repo.join(".git/worktrees/dirty/modules");
+        std::fs::create_dir(&modules).unwrap();
+        assert!(remove_anyway(get("dirty")).is_err());
+        assert!(d.join("a").exists() && !repo.join(".git/refs/stash").exists());
+        std::fs::remove_dir(&modules).unwrap();
         let (_, kept) = remove_anyway(get("dirty")).unwrap();
         assert_eq!(kept.len(), 2, "{kept:?}");
         assert!(!d.exists());
