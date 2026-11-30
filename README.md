@@ -56,7 +56,7 @@ Claude Code, Codex and Cursor create a git worktree per task (`.claude/worktrees
 
 Each removal re-checks all of this at the moment you press the button, then runs `git worktree remove` without `--force`. Branches are kept. Use the "agent worktrees" section of the review window or `diskwarden worktrees [--clean]`. Patterns, roots and the idle period are set under `[worktrees]` in the config.
 
-Worktrees that fail a check are held. In the review window a held one can still be removed with "remove anyway" (그래도 삭제). It moves uncommitted changes, untracked files included, to the repository's `git stash`, puts commits no branch or remote has on a `diskwarden/<name>` branch, and then removes the worktree with `--force`. The CLI has no remove-anyway option. One locked by a live Claude Code session is never removed. Other locks (Codex, Cursor, a manual `git worktree lock`) carry no process to check, so "remove anyway" unlocks them too.
+Worktrees that fail a check are held. In the review window a held one can still be removed with "remove anyway" (그래도 삭제). It moves uncommitted changes, untracked files included, to the repository's `git stash`, puts commits no branch or remote has on a `diskwarden/<name>` branch, and then removes the worktree with `--force`. Git-ignored files (build outputs, `node_modules`, `.env` …) are not stashed and are deleted with it. The CLI has no remove-anyway option. One locked by a live Claude Code session is never removed. Other locks (Codex, Cursor, a manual `git worktree lock`) carry no process to check, so "remove anyway" unlocks them too.
 
 ## Build and install
 ```bash
@@ -78,6 +78,67 @@ The binary inside the app is the CLI (`…/diskwarden.app/Contents/MacOS/diskwar
 3. Add `~/Applications/diskwarden.app` under System Settings › Privacy & Security › **Full Disk Access**. If the permission is missing, the review window says so and offers an "Open Settings" (설정 열기) button.
 
 Requirements: Mole (`brew install tw93/tap/mole` or similar). Optional: a logged-in Claude Code CLI (`claude`); without it diskwarden judges with built-in rules only.
+
+## Installing with a coding agent
+To have Claude Code, Codex or another coding agent install diskwarden, give it this:
+
+> Install diskwarden by following the "Instructions for agents" section of https://github.com/longfin/diskwarden/blob/main/README.md
+
+### Instructions for agents
+You are installing diskwarden for the person you are working with. Follow these steps in order. Run each check and stop on the first failure: tell the person what failed and what they can do, and don't work around it.
+
+**Ground rules**
+- Install only. Never run `diskwarden approve`, `diskwarden run`, `diskwarden worktrees --clean` or `mo clean` without `--dry-run`. Those delete files, and the person decides that from the review window.
+- Don't use `sudo` and don't change system settings. Before installing anything outside this repository (Rust, Mole, Linux packages), ask the person first.
+- Leave the config at its defaults unless the person asks for a change. Never set `auto_execute = true` on your own.
+
+**1. Check the platform.** Run `uname -s`.
+- `Darwin` (macOS): this is the tested platform. Continue.
+- `Linux`: builds, but scanning and the tray have never been run there. Tell the person this and continue only if they agree.
+- Anything else: stop. Windows is untested and Mole's Windows CLI is separate.
+
+**2. Check the prerequisites.**
+- `cargo --version`. If it is missing, ask the person to install Rust from https://rustup.rs.
+- `mo --version`. If it is missing on macOS, ask before running `brew install tw93/tap/mole`.
+- `claude --version`. This one is optional: without it diskwarden judges plans with built-in rules. If it is missing, mention this and continue.
+
+**3. Get the source.**
+```bash
+git clone https://github.com/longfin/diskwarden.git
+cd diskwarden
+```
+
+**4. Build and register.**
+
+On macOS:
+```bash
+scripts/make-signing-identity.sh    # once; adds a local signing certificate to the login keychain
+scripts/bundle-macos.sh --install   # builds the app, copies it to ~/Applications, registers launchd jobs
+mkdir -p ~/.local/bin
+ln -sf ~/Applications/diskwarden.app/Contents/MacOS/diskwarden ~/.local/bin/diskwarden
+```
+- `make-signing-identity.sh` may make macOS ask for the keychain password. If so, tell the person to approve it. Skipping this step still works, but macOS then asks for permissions again after every rebuild.
+- If `~/.local/bin` is not on `PATH`, say so, or use the full path from here on.
+
+On Linux:
+```bash
+sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev   # ask first; Debian/Ubuntu names
+cargo install --path crates/cli --locked
+diskwarden install
+```
+- The `apt-get` line is the one exception to the no-`sudo` rule, and only with the person's OK.
+- Without those packages, or for a CLI-only setup, use `cargo install --path crates/cli --locked --no-default-features`. It has no tray, notifications or review window.
+
+**5. Verify.** Run `diskwarden status`. Expect:
+- `scheduler: installed`
+- `tray: running`, for GUI builds. It may take a few seconds after install.
+
+Registering also runs one scan right away. That scan deletes nothing. With the `claude` CLI, it may spend a small amount of the person's Claude usage.
+
+**6. Hand over to the person.** Tell them:
+- On macOS, they must grant Full Disk Access themselves: System Settings › Privacy & Security › Full Disk Access › add `~/Applications/diskwarden.app`. Without it, macOS asks about "data from other apps" on every scan. You cannot do this step for them.
+- diskwarden now checks the disk every 15 minutes. When cleanup is worth doing, it sends a notification. Clicking it opens the review window, where they choose what to run.
+- `diskwarden uninstall` removes the scheduled jobs. On macOS, the app is in `~/Applications/diskwarden.app`.
 
 ## CLI
 ```bash
