@@ -106,9 +106,7 @@ pub fn run(s: Warden) -> Result<()> {
                     *flow = ControlFlow::Exit;
                     return;
                 } else if e.id == *items.open.id() {
-                    if let Some(p) = s.pending().or_else(|| s.all().into_iter().next()) {
-                        open_window(&p.id);
-                    }
+                    open_latest(&s);
                 } else if e.id == *items.scan.id() && !busy.swap(true, Ordering::SeqCst) {
                     scan(&proxy);
                 }
@@ -120,6 +118,9 @@ pub fn run(s: Warden) -> Result<()> {
                     &mut announced,
                 );
             }
+            // Double-clicking the app (or `open -a`) while this one runs: macOS
+            // reopens this process instead of starting a second one.
+            Event::Reopen { .. } => open_latest(&s),
             Event::UserEvent(UserEvent::ScanFinished(id)) => {
                 busy.store(false, Ordering::SeqCst);
                 if !id.is_empty() {
@@ -162,6 +163,13 @@ pub(crate) fn wait_for_click(title: &str, body: &str) -> bool {
     });
     rx.recv_timeout(std::time::Duration::from_secs(24 * 3600))
         .unwrap_or(false)
+}
+
+/// The review window for the pending proposal, else the latest one.
+fn open_latest(s: &Warden) {
+    if let Some(p) = s.pending().or_else(|| s.all().into_iter().next()) {
+        open_window(&p.id);
+    }
 }
 
 /// Open the review window in its own process.
