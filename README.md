@@ -54,9 +54,9 @@ Claude Code, Codex and Cursor create a git worktree per task (`.claude/worktrees
 - not locked by a running session. Claude Code locks are checked against their pid and start time; a lock left by a finished session is released and the worktree removed
 - no git activity for more than 3 days
 
-Each removal re-checks all of this at the moment you press the button, then runs `git worktree remove` without `--force`. Branches are kept.
+Each removal re-checks all of this at the moment you press the button, then runs `git worktree remove` without `--force`. Branches are kept. Use the "agent worktrees" section of the review window or `diskwarden worktrees [--clean]`. Patterns, roots and the idle period are set under `[worktrees]` in the config.
 
-Worktrees that fail a check are held. A held one can still be removed with "remove anyway" (그래도 삭제): uncommitted changes, untracked files included, go to the repository's `git stash`, commits no branch or remote has get a `diskwarden/<name>` branch, and then the worktree is removed with `--force`. One locked by a live Claude Code session is never removed. Other locks (Codex, Cursor, a manual `git worktree lock`) carry no process to check, so "remove anyway" unlocks them too. Use the "agent worktrees" section of the review window or `diskwarden worktrees [--clean]`. Patterns, roots and the idle period are set under `[worktrees]` in the config.
+Worktrees that fail a check are held. In the review window a held one can still be removed with "remove anyway" (그래도 삭제); the CLI has no such option: uncommitted changes, untracked files included, go to the repository's `git stash`, commits no branch or remote has get a `diskwarden/<name>` branch, and then the worktree is removed with `--force`. One locked by a live Claude Code session is never removed. Other locks (Codex, Cursor, a manual `git worktree lock`) carry no process to check, so "remove anyway" unlocks them too.
 
 ## Build and install
 ```bash
@@ -117,7 +117,7 @@ The tray and the review window are separate processes, since each needs an event
 - Nothing the LLM writes is executed. It only says approve or hold on Mole's plan and writes advice for a person to read; one-off commands come from the fixed catalog alone.
 - The review window can run only the action ids it rendered for that proposal.
 - Hard rules (for example, emptying the Trash) are always high risk and force a hold. While a high risk still applies (say, the Trash has not been emptied since the scan), a held plan can be run from the window only after ticking the risk acknowledgement (위험 항목을 확인했고 그래도 실행).
-- Numbers come from Mole's output and the read-only probes; numbers from the LLM are discarded. An action's "evidence" is the matching Mole line shown as-is, not a promise of space freed.
+- Sizes attached to plans, suggestions and actions come from Mole's output and the read-only probes; any size the LLM supplies for a suggestion is discarded. The LLM's summary is prose for a person and may restate those figures. An action's "evidence" is the matching Mole line shown as-is, not a promise of space freed.
 - `auto_execute` is off by default. Even when on, it runs only below `critical_free_gb`, on an approve verdict, with no high risks.
 
 ## Platform status
