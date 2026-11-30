@@ -129,17 +129,17 @@ cargo install --path crates/cli --locked
 diskwarden install
 ```
 - The `apt-get` line is the one exception to the no-`sudo` rule, and only with the person's OK.
-- Without the GTK/WebKit packages, or for a CLI-only setup, keep `build-essential` and use `cargo install --path crates/cli --locked --no-default-features`. It has no tray, notifications or review window.
+- Without the GTK/WebKit packages, or for a CLI-only setup, keep `build-essential` and use `cargo install --path crates/cli --locked --no-default-features`. It has no tray and no review window; notifications are plain `notify-send` messages.
 
 **5. Verify.** Run `diskwarden status`. One of the lines it prints contains `scheduler: … · tray: …`. Expect:
 - `scheduler: installed`
-- `tray: running`, on macOS GUI builds. It may take a few seconds after install. On Linux, `tray: not running` is expected until the next login, because the tray is set to autostart then.
+- `tray: running`, on macOS GUI builds. It may take a few seconds after install. On Linux GUI builds, `tray: not running` is expected until the next login, because the tray is set to autostart then. Headless builds have no tray, so it always says `not running`.
 
 A fresh install usually scans once right away, on both platforms, then ticks every 15 minutes. Scans delete nothing unless `auto_execute` is on (see the ground rules). With the `claude` CLI, a scan may spend a small amount of the person's Claude usage.
 
 **6. Hand over to the person.** Tell them:
 - On macOS, they must grant Full Disk Access themselves: System Settings › Privacy & Security › Full Disk Access › add `~/Applications/diskwarden.app`. Without it, macOS asks about "data from other apps" on every scan. You cannot do this step for them.
-- diskwarden now checks the disk every 15 minutes. When cleanup is worth doing, it sends a notification. On macOS, clicking it opens the review window, where they choose what to run. On Linux the notification can't be clicked yet: open the window from the tray menu (검토 창 열기) or with `diskwarden ui`.
+- diskwarden now checks the disk every 15 minutes. When cleanup is worth doing, it sends a notification. On macOS, clicking it opens the review window, where they choose what to run. On Linux the notification can't be clicked yet: open the window from the tray menu (검토 창 열기) or with `diskwarden ui`. With a headless build there is no window: they read a proposal with `diskwarden show` and act on it themselves with `diskwarden run <action>` or `diskwarden approve`.
 - `diskwarden uninstall` removes the scheduled jobs. On macOS, the app is in `~/Applications/diskwarden.app`.
 
 ## CLI
