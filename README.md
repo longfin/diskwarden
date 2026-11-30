@@ -100,9 +100,9 @@ You are installing diskwarden for the person you are working with. Follow these 
 **2. Check the prerequisites.**
 - macOS: `xcode-select -p`. If it fails, ask the person to run `xcode-select --install`; git and the Rust linker need it.
 - Linux: `cc --version`. The Rust linker needs a C toolchain; the package line in step 4 includes `build-essential`.
-- `cargo --version`. If it is missing, ask the person to install Rust from https://rustup.rs.
+- `cargo --version`. It must be 1.88 or newer (edition 2024 with let-chains). If it is missing, ask the person to install Rust from https://rustup.rs; if it is older, ask before running `rustup update` (a distro-packaged cargo is usually too old).
 - `mo --version`. diskwarden can't scan without Mole, so if it is missing, stop until it is installed. On macOS, ask before running `brew install tw93/tap/mole`. Elsewhere, point the person to https://github.com/tw93/Mole.
-- `claude --version`. This one is optional: without it diskwarden judges plans with built-in rules. If it is missing, mention this and continue.
+- `claude --version`. This one is optional: without it diskwarden judges plans with built-in rules. If it is missing, mention this and continue. Scheduled scans don't use your shell's PATH: they find `claude` only on the job's PATH (macOS: `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`) or at `~/.local/bin/claude`. If `command -v claude` points elsewhere (nvm, a custom npm prefix), tell the person scheduled scans will use the built-in rules.
 
 **3. Get the source.**
 ```bash
@@ -119,7 +119,7 @@ scripts/bundle-macos.sh --install   # builds the app, copies it to ~/Application
 mkdir -p ~/.local/bin
 ln -sf ~/Applications/diskwarden.app/Contents/MacOS/diskwarden ~/.local/bin/diskwarden
 ```
-- `make-signing-identity.sh` may make macOS ask for the keychain password. If so, tell the person to approve it. Skipping this step still works, but macOS then asks for permissions again after every rebuild.
+- macOS may ask for the keychain password, or ask to let `codesign` use the "diskwarden local" key, during `make-signing-identity.sh` or the first signing in `bundle-macos.sh`. The build waits on that dialog. Tell the person to approve it ("Always Allow" stops it on later rebuilds). Skipping this step still works, but macOS then asks for permissions again after every rebuild.
 - If `~/.local/bin` is not on `PATH`, say so, or use the full path from here on.
 
 On Linux:
@@ -135,7 +135,7 @@ diskwarden install
 - `scheduler: installed`
 - `tray: running`, on macOS GUI builds. It may take a few seconds after install. On Linux, `tray: not running` is expected until the next login, because the tray is set to autostart then.
 
-A fresh install usually scans once right away, on both platforms, then ticks every 15 minutes. Scans delete nothing. With the `claude` CLI, a scan may spend a small amount of the person's Claude usage.
+A fresh install usually scans once right away, on both platforms, then ticks every 15 minutes. Scans delete nothing unless `auto_execute` is on; if an existing config has `auto_execute = true`, tell the person before you register. With the `claude` CLI, a scan may spend a small amount of the person's Claude usage.
 
 **6. Hand over to the person.** Tell them:
 - On macOS, they must grant Full Disk Access themselves: System Settings › Privacy & Security › Full Disk Access › add `~/Applications/diskwarden.app`. Without it, macOS asks about "data from other apps" on every scan. You cannot do this step for them.
@@ -144,7 +144,7 @@ A fresh install usually scans once right away, on both platforms, then ticks eve
 
 ## CLI
 ```bash
-diskwarden tick --force         # scan once now (deletes nothing)
+diskwarden tick --force         # scan once now (deletes nothing unless auto_execute is on)
 diskwarden ui [id]              # review window
 diskwarden actions [id]         # list one-off actions
 diskwarden run <action>         # preview → confirm → run
