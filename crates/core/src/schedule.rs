@@ -129,11 +129,7 @@ mod imp {
 
     pub fn install(cfg: &Config, state: &Path, with_tray: bool) -> Result<Vec<String>> {
         std::fs::create_dir_all(state)?;
-        let home = dirs::home_dir().unwrap_or_default();
-        let path_env = format!(
-            "{}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            home.display()
-        );
+        let path_env = crate::util::tool_dirs().join(":");
         let (exe, st) = (
             exe()?.to_string_lossy().into_owned(),
             state.to_string_lossy().into_owned(),

@@ -102,6 +102,15 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "gui")]
+    if in_app_bundle() {
+        // Finder starts apps with a bare PATH (no Homebrew), and every review
+        // window and action this process spawns inherits it.
+        let path = std::env::var("PATH").unwrap_or_default();
+        let path = diskwarden_core::util::path_with_tool_dirs(&path);
+        // SAFETY: first thing in main, before any other thread exists.
+        unsafe { std::env::set_var("PATH", path) };
+    }
     let cli = Cli::parse();
     #[cfg(all(feature = "gui", target_os = "macos"))]
     if !matches!(cli.cmd, Some(Cmd::Notify { .. })) {
