@@ -571,18 +571,37 @@ pub fn remove_anyway(wt: &Worktree) -> Result<(u64, Vec<String>)> {
         git(&wt.repo, &["worktree", "unlock", &p])?;
     }
     // No --force: git still drops ignored files (builds, node_modules), but
-    // refuses if something wrote to the worktree after the stash above.
-    if let Err(e) = git(&wt.repo, &["worktree", "remove", &p]) {
+    // refuses if something wrote to the worktree after the stash above. Git
+    // can't remove one with checked-out submodules at all without it, so only
+    // there it's forced (the stash and branch above already ran).
+    let mut args = vec!["worktree", "remove"];
+    if has_submodules(path) {
+        args.push("--force");
+    }
+    args.push(&p);
+    if let Err(e) = git(&wt.repo, &args) {
         if fresh.locked.is_some() {
             let reason = l.locked.as_deref().unwrap_or("");
             let _ = git(&wt.repo, &["worktree", "lock", "--reason", reason, &p]);
         }
-        return Err(e.context(format!(
-            "{}: 정리 중에 다시 바뀌어서 지우지 않았어요",
-            fresh.name()
-        )));
+        let changed = git(path, &["status", "--porcelain"]).is_ok_and(|s| !s.trim().is_empty());
+        return Err(if changed {
+            e.context(format!(
+                "{}: 정리 중에 다시 바뀌어서 지우지 않았어요",
+                fresh.name()
+            ))
+        } else {
+            e
+        });
     }
     Ok((fresh.bytes, kept))
+}
+
+/// A submodule is checked out here (`git submodule status` marks the ones
+/// that aren't with a leading `-`).
+fn has_submodules(worktree: &Path) -> bool {
+    git(worktree, &["submodule", "status"])
+        .is_ok_and(|out| out.lines().any(|l| !l.is_empty() && !l.starts_with('-')))
 }
 
 /// `-c user.*` for a stash commit when git has no identity configured.
