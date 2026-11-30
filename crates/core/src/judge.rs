@@ -84,8 +84,10 @@ The JSON at the end has two parts:
   (`consumed_per_day_gb`, positive when the disk is filling up, and `days_to_full`).
 - `mole_plan`: a digest of `mo clean --dry-run` from the Mole cleaner.
   - `sections[].entries[]`: what `mo clean` WILL delete if approved, each with
-    `what` (Mole's label) and `bytes`. Deletion is permanent; caches do not go
-    through the Trash. The plan is all-or-nothing: no entry can be skipped.
+    `what` (Mole's label) and `bytes`. Only each section's largest entries are
+    listed; `entry_count` is the real total and `bytes` the section's total, so
+    a section may delete more than you can see. Deletion is permanent; caches
+    do not go through the Trash. The plan is all-or-nothing: no entry can be skipped.
   - `review_only[]`: large items Mole will NOT touch and leaves for a person.
   - `potential_bytes` / `potential_items`: Mole's estimate for the whole plan.
   - `notes`: Mole's skips and hints.
@@ -123,8 +125,9 @@ Return a JSON object matching the schema. Write all prose (`summary_ko`, `why`,
    - `why`: what is taking the space and what removing it costs.
    - Leave out `est_gb`; the system fills it from Mole's numbers.
 
-Use only what is in the input: never invent paths, sizes or percentages, and
-quote numbers only as the input gives them.
+Use only what is in the input: never invent paths, sizes or percentages. You
+may convert the given byte counts to GB or MB, but do not estimate or derive
+figures the input does not contain.
 
 Input:
 "#;

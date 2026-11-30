@@ -73,7 +73,7 @@ The binary inside the app is the CLI (`…/diskwarden.app/Contents/MacOS/diskwar
 
 1. `scripts/make-signing-identity.sh` creates a local code-signing certificate ("diskwarden local") in your login keychain. Bundles signed with it keep the same identity across rebuilds, so macOS recognises them as the same app. With ad-hoc signing every build looks like a new app and earlier grants are lost.
 2. `scripts/bundle-macos.sh --install`
-3. Add `~/Applications/diskwarden.app` under System Settings › Privacy & Security › **Full Disk Access**. If the permission is missing, the review window says so and offers an "Open Settings" button.
+3. Add `~/Applications/diskwarden.app` under System Settings › Privacy & Security › **Full Disk Access**. If the permission is missing, the review window says so and offers an "Open Settings" (설정 열기) button.
 
 Requirements: Mole (`brew install tw93/tap/mole` or similar). Optional: a logged-in Claude Code CLI (`claude`); without it diskwarden judges with built-in rules only.
 
@@ -113,7 +113,7 @@ The tray and the review window are separate processes, since each needs an event
 ## Safety principles
 - The LLM never produces paths or commands. It only says approve or hold on Mole's plan; one-off commands come from the fixed catalog alone.
 - The review window can run only the action ids it rendered for that proposal.
-- Hard rules (for example, emptying the Trash) are always high risk and force a hold. A held plan can be run from the window only after ticking "I understand the risk".
+- Hard rules (for example, emptying the Trash) are always high risk and force a hold. A held plan can be run from the window only after ticking the risk acknowledgement (위험 항목을 확인했고 그래도 실행).
 - Numbers come only from Mole's output; numbers from the LLM are discarded. An action's "evidence" is the matching Mole line shown as-is, not a promise of space freed.
 - `auto_execute` is off by default. Even when on, it runs only below `critical_free_gb`, on an approve verdict, with no high risks.
 
