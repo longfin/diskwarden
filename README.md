@@ -139,7 +139,8 @@ A fresh install usually scans once right away, on both platforms, then ticks eve
 
 **6. Hand over to the person.** Tell them:
 - On macOS, they must grant Full Disk Access themselves: System Settings › Privacy & Security › Full Disk Access › add `~/Applications/diskwarden.app`. Without it, macOS asks about "data from other apps" on every scan. You cannot do this step for them.
-- diskwarden now checks the disk every 15 minutes. When cleanup is worth doing, it sends a notification. On macOS, clicking it opens the review window, where they choose what to run. On Linux the notification can't be clicked yet: open the window from the tray menu (검토 창 열기) or with `diskwarden ui`. With a headless build there is no window: they read a proposal with `diskwarden show` and act on it themselves with `diskwarden run <action>` or `diskwarden approve`.
+- diskwarden now checks the disk every 15 minutes. When cleanup is worth doing, it sends a notification. On macOS, clicking it opens the review window, where they choose what to run. On Linux the notification can't be clicked yet: open the window from the tray menu (검토 창 열기) or with `diskwarden ui`. With a headless build there is no window: they read a proposal with `diskwarden show` (ignore its `diskwarden ui` hint, which needs a GUI build) and act on it themselves with `diskwarden run <action>` or `diskwarden approve`.
+- On Linux the schedule is a `systemctl --user` timer, so it runs only while they are logged in unless lingering is on (`loginctl enable-linger`, their call; it may need `sudo`). Notifications go through `notify-send` and silently go nowhere without a desktop notification daemon, so on a server they should check `diskwarden status` and `diskwarden show` themselves.
 - `diskwarden uninstall` removes the scheduled jobs. On macOS, the app is in `~/Applications/diskwarden.app`.
 
 ## CLI
