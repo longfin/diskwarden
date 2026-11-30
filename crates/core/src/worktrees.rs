@@ -607,11 +607,12 @@ fn has_submodules(worktree: &Path) -> bool {
     if Path::new(admin.trim()).join("modules").exists() {
         return true;
     }
-    let Ok(index) = git(worktree, &["ls-files", "--stage"]) else {
+    // -z: paths unquoted (non-ASCII ones are C-quoted otherwise).
+    let Ok(index) = git(worktree, &["ls-files", "--stage", "-z"]) else {
         return true;
     };
     // Gitlinks (mode 160000) that are checked out; uninitialized ones are empty dirs.
-    index.lines().any(|l| {
+    index.split('\0').any(|l| {
         l.starts_with("160000 ")
             && l.split_once('\t')
                 .is_some_and(|(_, p)| worktree.join(p).join(".git").exists())
