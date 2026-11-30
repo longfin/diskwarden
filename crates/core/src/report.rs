@@ -360,9 +360,12 @@ function finish(card,freed){
 }
 // Agent worktrees arrive after the page (sizing takes a while).
 const fmtGB=b=>(b/1e9).toFixed(2)+'GB';
-function wtRecount(){ const rows=$$('#wt-safe .act'), t=$('#wt-total'), c=$('#wt-count');
+function wtRecount(){ heldRecount(); const rows=$$('#wt-safe .act'), t=$('#wt-total'), c=$('#wt-count');
   if(!t) return; if(!rows.length){ t.closest('.plan-head').innerHTML='<div class=dim>지울 수 있는 worktree를 모두 정리했어요.</div>'; return; }
   t.textContent=fmtGB(rows.reduce((s,r)=>s+(+r.dataset.bytes),0)); c.textContent=rows.length; }
+function heldRecount(){ const box=$('.wt-held'); if(!box) return; const rows=$$('.wt-held .act');
+  if(!rows.length){ box.remove(); return; }
+  $('#held-count').textContent=rows.length; $('#held-total').textContent=fmtGB(rows.reduce((s,r)=>s+(+r.dataset.bytes),0)); }
 __ms.wts=html=>{ const box=$('#wts'); if(!box) return; box.innerHTML=html;
   $$('#wt-safe .act').forEach(row=>{ const b=$('button[data-cmd=rmwt]',row), label=b.textContent;
     b.onclick=()=>arm(b,label,()=>{ b.textContent='삭제 중…'; send('rmwt',row.dataset.id,(ok,t,freed)=>{ b.textContent=label;
@@ -485,14 +488,14 @@ pub fn worktree_section(wts: &[Worktree], min_idle_days: f64) -> String {
         String::new()
     } else {
         format!(
-            r#"<details class=wt-held><summary>보류 {}개 · {} <span class=dim>— 작업이 남아 있을 수 있어 자동으로는 건드리지 않아요</span></summary>{}</details>"#,
+            r#"<details class=wt-held><summary>보류 <span id=held-count>{}</span>개 · <span id=held-total>{}</span> <span class=dim>— 작업이 남아 있을 수 있어 자동으로는 건드리지 않아요</span></summary>{}</details>"#,
             held.len(),
             total(&held),
             held.iter().map(|w| row(w, false)).collect::<String>()
         )
     };
     format!(
-        r#"{head}<div id=wt-safe>{safe_rows}</div>{held_block}<div class=dim style="margin-top:8px">삭제는 누르는 순간 다시 확인한 뒤 <code>git worktree remove</code>로 해요. 브랜치는 지우지 않습니다. 보류 항목의 <b>그래도 삭제</b>는 커밋 안 한 변경을 저장소의 <code>git stash</code>에, 어느 브랜치에도 없는 커밋은 <code>diskwarden/…</code> 브랜치에 남긴 뒤 지워요. 실행 중인 세션이 쓰는 건 지울 수 없어요.</div>"#
+        r#"{head}<div id=wt-safe>{safe_rows}</div>{held_block}<div class=dim style="margin-top:8px">삭제는 누르는 순간 다시 확인한 뒤 <code>git worktree remove</code>로 해요. 브랜치는 지우지 않습니다. 보류 항목의 <b>그래도 삭제</b>는 커밋 안 한 변경을 저장소의 <code>git stash</code>에, 어느 브랜치에도 없는 커밋은 <code>diskwarden/…</code> 브랜치에 남긴 뒤 지워요. 두 경우 모두 git이 무시하는 파일(빌드 결과, <code>node_modules</code>, <code>.env</code> 등)은 남기지 않고 <b>영구히 지워요</b>. 실행 중인 세션이 쓰는 건 지울 수 없어요.</div>"#
     )
 }
 
@@ -854,7 +857,11 @@ mod tests {
         );
         assert!(html.contains("모두 삭제") && html.contains(r#"id=wt-total>4.00GB"#));
         assert!(html.contains("끝난 세션이 남긴 잠금"));
-        assert!(html.contains("보류 1개") && html.contains("커밋 안 한 변경 3개"));
+        assert!(
+            html.contains("보류 <span id=held-count>1</span>개")
+                && html.contains("영구히 지워요")
+                && html.contains("커밋 안 한 변경 3개")
+        );
         assert_eq!(
             html.matches(r#"data-cmd="rmwt""#).count(),
             2,
