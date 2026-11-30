@@ -120,8 +120,10 @@ Return a JSON object matching the schema. Write all prose (`summary_ko`, `why`,
    entries from the plan, since Mole cannot.
 4. `manual_suggestions`: steps a person could take for the `review_only`
    items, biggest first, plus anything the growth trend calls for.
-   - `title`: must contain the item's English name as it appears in `what`
-     (e.g. "Docker storage"); the system matches on it to attach sizes and buttons.
+   - `title`: for a `review_only` item, must contain its English name as it
+     appears in `what` (e.g. "Docker storage"); the system matches on it to
+     attach sizes and buttons. A suggestion about the growth trend alone must
+     not name any `review_only` item.
    - `how`: what to do, as guidance for a person; may name commands to try.
    - `why`: what is taking the space and what removing it costs.
    - Leave out `est_gb`; the system fills it from Mole's numbers.

@@ -1,7 +1,7 @@
 # diskwarden
 
 A **resident disk-hygiene agent** built on top of [Mole](https://github.com/tw93/Mole). One Rust binary: CLI, tray icon and review window.
-It watches your disk, and when space gets tight it runs `mo clean --dry-run`, has an LLM judge the plan, and sends a **notification you can click to review and run the cleanup**.
+It watches your disk, and when a scan is due (space is low, the disk is on track to fill up, or once a day) it runs `mo clean --dry-run`, has an LLM judge the plan, and sends a **notification you can click to review and run the cleanup**.
 
 > diskwarden is an independent tool, not part of the Mole project. It calls the Mole CLI you have installed; it does not bundle or modify Mole's code.
 > This repository is MIT-licensed. Mole is GPL-3.0.
@@ -28,7 +28,7 @@ diskwarden ui (review window, system webview)
 
 ## One-off actions
 The LLM never writes commands. The review window shows entries from a **fixed catalog** in
-[`actions.rs`](crates/core/src/actions.rs), and only those that match something in the current scan and whose tool is installed. Every action runs as an argv (no shell), can be previewed first, and is logged to `actions.jsonl`.
+[`actions.rs`](crates/core/src/actions.rs), and only those that match something in the current scan, whose tool is installed, and whose read-only probe ([`probe.rs`](crates/core/src/probe.rs): `docker system df`, `brew cleanup -n`, a directory size …) shows something to free. Every action runs as an argv (no shell), can be previewed first, and is logged to `actions.jsonl`.
 
 | id | command | level |
 |---|---|---|
@@ -47,14 +47,16 @@ The LLM never writes commands. The review window shows entries from a **fixed ca
 Anything that may hold data, such as Docker volumes, is deliberately left out of the catalog. Run buttons need two presses.
 
 ## Agent worktrees
-Claude Code, Codex and Cursor create a git worktree per task (`.claude/worktrees/`, `.codex/worktrees/`, `.cursor/worktrees/`) and often leave them behind. diskwarden finds repositories up to three levels below your home directory and checks each one's `git worktree list`. A worktree can be removed only when removing it loses nothing:
+Claude Code, Codex and Cursor create a git worktree per task (`.claude/worktrees/`, `.codex/worktrees/`, `.cursor/worktrees/`) and often leave them behind. diskwarden finds repositories up to three levels below your home directory and checks each one's `git worktree list`. A worktree is offered for removal when removing it loses nothing:
 
 - no uncommitted changes and no untracked files
 - every commit on its HEAD is on a remote branch (held if there is no remote)
 - not locked by a running session. Claude Code locks are checked against their pid and start time; a lock left by a finished session is released and the worktree removed
 - no git activity for more than 3 days
 
-Each removal re-checks all of this at the moment you press the button, then runs `git worktree remove` (never `--force`). Branches are kept. Use the "agent worktrees" section of the review window or `diskwarden worktrees [--clean]`. Patterns, roots and the idle period are set under `[worktrees]` in the config.
+Each removal re-checks all of this at the moment you press the button, then runs `git worktree remove` without `--force`. Branches are kept.
+
+Worktrees that fail a check are held. A held one can still be removed with "remove anyway" (그래도 삭제): uncommitted changes, untracked files included, go to the repository's `git stash`, commits no branch or remote has get a `diskwarden/<name>` branch, and then the worktree is removed with `--force`. One that a running session is using is never removed. Use the "agent worktrees" section of the review window or `diskwarden worktrees [--clean]`. Patterns, roots and the idle period are set under `[worktrees]` in the config.
 
 ## Build and install
 ```bash
@@ -98,6 +100,7 @@ crates/core   diskwarden-core (library)
   mole.rs       Mole adapter: the only module that runs Mole; dry-run parser
   judge.rs      LLM judgment, hard rules, guard merge, size grounding
   actions.rs    one-off action catalog and relevance matching
+  probe.rs      read-only estimates of what each action would free
   worktrees.rs  agent worktree discovery and safety checks
   warden.rs     tick, proposals, execution (with re-verification), action runs, tray detection
   report.rs     Markdown and the review-window page (HTML/JS, IPC)
@@ -114,7 +117,7 @@ The tray and the review window are separate processes, since each needs an event
 - The LLM never produces paths or commands. It only says approve or hold on Mole's plan; one-off commands come from the fixed catalog alone.
 - The review window can run only the action ids it rendered for that proposal.
 - Hard rules (for example, emptying the Trash) are always high risk and force a hold. A held plan can be run from the window only after ticking the risk acknowledgement (위험 항목을 확인했고 그래도 실행).
-- Numbers come only from Mole's output; numbers from the LLM are discarded. An action's "evidence" is the matching Mole line shown as-is, not a promise of space freed.
+- Numbers come from Mole's output and the read-only probes; numbers from the LLM are discarded. An action's "evidence" is the matching Mole line shown as-is, not a promise of space freed.
 - `auto_execute` is off by default. Even when on, it runs only below `critical_free_gb`, on an approve verdict, with no high risks.
 
 ## Platform status
