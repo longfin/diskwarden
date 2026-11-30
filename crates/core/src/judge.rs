@@ -305,12 +305,12 @@ pub fn review_item(title: &str, d: &Digest) -> Option<usize> {
         .enumerate()
         .filter_map(|(i, r)| {
             let name = r.what.split('·').next().unwrap_or(&r.what).to_lowercase();
-            let hits: Vec<_> = name
-                .split_whitespace()
-                .filter(|w| w.len() >= 3 && title.contains(*w))
-                .collect();
-            let distinctive = hits.iter().any(|w| !GENERIC.contains(w));
-            distinctive.then_some((hits.len(), r.bytes, i))
+            let words: Vec<_> = name.split_whitespace().filter(|w| w.len() >= 3).collect();
+            let hits: Vec<_> = words.iter().filter(|w| title.contains(**w)).collect();
+            // A name made only of generic words ("Large files") counts in full.
+            let enough = hits.iter().any(|w| !GENERIC.contains(w))
+                || (!hits.is_empty() && hits.len() == words.len());
+            enough.then_some((hits.len(), r.bytes, i))
         })
         .max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
         .map(|(_, _, i)| i)
