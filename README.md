@@ -100,7 +100,7 @@ You are installing diskwarden for the person you are working with. Follow these 
 **2. Check the prerequisites.**
 - macOS: `xcode-select -p`. If it fails, ask the person to run `xcode-select --install`; git and the Rust linker need it.
 - Linux: `cc --version`. The Rust linker needs a C toolchain; the package line in step 4 includes `build-essential`.
-- `cargo --version`. It must be 1.88 or newer (edition 2024 with let-chains). If it is missing, ask the person to install Rust from https://rustup.rs; if it is older, ask before running `rustup update` (a distro-packaged cargo is usually too old).
+- `cargo --version`. It must be 1.90 or newer (the locked `tray-icon` and `muda` need it; a `--no-default-features` build needs 1.88). If it is missing, ask the person to install Rust from https://rustup.rs; if it is older, ask before running `rustup update` (a distro-packaged cargo is usually too old).
 - `mo --version`. diskwarden can't scan without Mole, so if it is missing, stop until it is installed. On macOS, ask before running `brew install tw93/tap/mole`. Elsewhere, point the person to https://github.com/tw93/Mole.
 - `claude --version`. This one is optional: without it diskwarden judges plans with built-in rules. If it is missing, mention this and continue. Scheduled scans don't use your shell's PATH: they find `claude` only on the job's PATH (macOS: `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/bin`) or at `~/.local/bin/claude`. If `command -v claude` points elsewhere (nvm, a custom npm prefix), tell the person scheduled scans will use the built-in rules.
 
