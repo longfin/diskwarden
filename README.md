@@ -56,7 +56,7 @@ Claude Code, Codex and Cursor create a git worktree per task (`.claude/worktrees
 
 Each removal re-checks all of this at the moment you press the button, then runs `git worktree remove` without `--force`. Branches are kept. Use the "agent worktrees" section of the review window or `diskwarden worktrees [--clean]`. Patterns, roots and the idle period are set under `[worktrees]` in the config.
 
-Worktrees that fail a check are held. In the review window a held one can still be removed with "remove anyway" (그래도 삭제); the CLI has no such option: uncommitted changes, untracked files included, go to the repository's `git stash`, commits no branch or remote has get a `diskwarden/<name>` branch, and then the worktree is removed with `--force`. One locked by a live Claude Code session is never removed. Other locks (Codex, Cursor, a manual `git worktree lock`) carry no process to check, so "remove anyway" unlocks them too.
+Worktrees that fail a check are held. In the review window a held one can still be removed with "remove anyway" (그래도 삭제). It moves uncommitted changes, untracked files included, to the repository's `git stash`, puts commits no branch or remote has on a `diskwarden/<name>` branch, and then removes the worktree with `--force`. The CLI has no remove-anyway option. One locked by a live Claude Code session is never removed. Other locks (Codex, Cursor, a manual `git worktree lock`) carry no process to check, so "remove anyway" unlocks them too.
 
 ## Build and install
 ```bash
@@ -97,7 +97,7 @@ State: `~/.local/state/diskwarden` (Windows: `%LOCALAPPDATA%`). Override with `D
 crates/core   diskwarden-core (library)
   config.rs     config and paths
   disk.rs       measurement (statvfs / GetDiskFreeSpaceExW), growth trend, triggers
-  mole.rs       Mole adapter: the only module that runs Mole; dry-run parser
+  mole.rs       Mole adapter: runs `mo clean` (dry run and real), parses the dry run
   judge.rs      LLM judgment, hard rules, guard merge, size grounding
   actions.rs    one-off action catalog and relevance matching
   probe.rs      read-only estimates of what each action would free
@@ -116,7 +116,7 @@ The tray and the review window are separate processes, since each needs an event
 ## Safety principles
 - Nothing the LLM writes is executed. It only says approve or hold on Mole's plan and writes advice for a person to read; one-off commands come from the fixed catalog alone.
 - The review window can run only the action ids it rendered for that proposal.
-- Hard rules (for example, emptying the Trash) are always high risk and force a hold. While a high risk still applies (say, the Trash has not been emptied since the scan), a held plan can be run from the window only after ticking the risk acknowledgement (위험 항목을 확인했고 그래도 실행).
+- Hard rules (for example, emptying the Trash) are always high risk and force a hold. A held plan can be run from the window only after ticking the risk acknowledgement (위험 항목을 확인했고 그래도 실행). The tick is dropped once every high risk behind the hold is resolved, say the Trash was emptied after the scan.
 - Sizes attached to plans, suggestions and actions come from Mole's output and the read-only probes; any size the LLM supplies for a suggestion is discarded. The LLM's summary is prose for a person and may restate those figures. An action's "evidence" is the matching Mole line shown as-is, not a promise of space freed.
 - `auto_execute` is off by default. Even when on, it runs only below `critical_free_gb`, on an approve verdict, with no high risks.
 
