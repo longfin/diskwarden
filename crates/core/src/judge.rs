@@ -275,6 +275,8 @@ pub fn ground_sizes(j: &mut Judgment, d: &Digest) {
 
 /// The review-only item (index into `d.review_only`) a suggestion is about:
 /// the one whose name words its title mentions most (ties → larger item).
+/// One shared word isn't enough for a multi-word name ("cache 증가 추세" is not
+/// about "Hugging Face cache"): it takes two, or the whole name if shorter.
 /// Sizes and the page's buttons hang off this, never off the LLM's text.
 pub fn review_item(title: &str, d: &Digest) -> Option<usize> {
     let title = title.to_lowercase();
@@ -283,11 +285,9 @@ pub fn review_item(title: &str, d: &Digest) -> Option<usize> {
         .enumerate()
         .filter_map(|(i, r)| {
             let name = r.what.split('·').next().unwrap_or(&r.what).to_lowercase();
-            let score = name
-                .split_whitespace()
-                .filter(|w| w.len() >= 3 && title.contains(*w))
-                .count();
-            (score > 0).then_some((score, r.bytes, i))
+            let words: Vec<_> = name.split_whitespace().filter(|w| w.len() >= 3).collect();
+            let score = words.iter().filter(|w| title.contains(**w)).count();
+            (score > 0 && score >= words.len().min(2)).then_some((score, r.bytes, i))
         })
         .max_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)))
         .map(|(_, _, i)| i)
@@ -382,10 +382,11 @@ mod tests {
             sugg("Hugging Face 캐시 모델 정리"),
             sugg("Docker storage 정리"),
             sugg("휴지통 직접 검토"),
+            sugg("cache 증가 추세 확인"), // one generic word: not Hugging Face cache
         ];
         ground_sizes(&mut j, &digest());
         let est: Vec<_> = j.manual_suggestions.iter().map(|s| s.est_gb).collect();
-        assert_eq!(est, vec![Some(3.92), Some(24.19), None]);
+        assert_eq!(est, vec![Some(3.92), Some(24.19), None, None]);
     }
 
     #[test]
