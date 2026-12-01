@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{self, Action};
-use crate::agentfiles::{self, Leftovers};
+use crate::agentfiles::{self, Leftovers, Trashed};
 use crate::config::{self, Config};
 use crate::disk::{self, Growth, Sample};
 use crate::judge::{self, DiskInfo, Judgment, Verdict};
@@ -723,6 +723,61 @@ impl Warden {
             }
             Err(e) => {
                 self.log(&format!("worktree kept: {}: {e:#}", wt.path.display()));
+                Err(e)
+            }
+        }
+    }
+
+    /// The folder to show for one agent-leftover group of this proposal.
+    /// Only groups the proposal lists can be opened or trashed from the page.
+    pub fn agent_files_dir(&self, pid: &str, path: &str) -> Result<PathBuf> {
+        let p = self.get(pid)?;
+        let listed = p
+            .agent_files
+            .is_some_and(|l| l.groups.iter().any(|g| g.path == path));
+        if !listed {
+            bail!("이 제안에 없는 항목이에요");
+        }
+        let path = PathBuf::from(path);
+        if path.is_dir() {
+            return Ok(path);
+        }
+        path.parent()
+            .filter(|d| d.is_dir())
+            .map(Path::to_path_buf)
+            .context("폴더가 더 이상 없어요")
+    }
+
+    /// Move one agent-leftover group of this proposal to the Trash. The files
+    /// come from a fresh scan made now, never from the stored proposal, and a
+    /// group touched since the proposal's idle threshold is refused.
+    pub fn trash_agent_files(&self, pid: &str, path: &str) -> Result<Trashed> {
+        self.agent_files_dir(pid, path)?;
+        let min_idle = self
+            .get(pid)?
+            .agent_files
+            .map_or(self.cfg.agent_files.min_idle_days, |l| l.min_idle_days);
+        let _lock = self.try_lock("agent-files-trash", "산출물 정리")?;
+        match agentfiles::trash_group(path, min_idle) {
+            Ok(t) => {
+                self.log(&format!(
+                    "agent files trashed: {path} ({} files, {}{})",
+                    t.files,
+                    gb(t.bytes as f64),
+                    if t.whole_dir { ", whole directory" } else { "" }
+                ));
+                // Gone from the list, so a reload doesn't offer it again.
+                let mut p = self.get(pid)?;
+                if let Some(l) = &mut p.agent_files {
+                    l.groups.retain(|g| g.path != path);
+                    l.bytes = l.bytes.saturating_sub(t.bytes);
+                    l.files = l.files.saturating_sub(t.files);
+                    self.save(&p)?;
+                }
+                Ok(t)
+            }
+            Err(e) => {
+                self.log(&format!("agent files kept: {path}: {e:#}"));
                 Err(e)
             }
         }

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use diskwarden_core::actions::{self, Match};
-use diskwarden_core::util::{gb, run_with_timeout};
+use diskwarden_core::util::{gb, run_with_timeout, size};
 use diskwarden_core::worktrees::Worktree;
 use diskwarden_core::{ScanStage, Status, TickOutcome, Warden, disk, report};
 
@@ -428,6 +428,30 @@ fn handle(
                     };
                     reply(ok, text.into(), None);
                 }
+                // Agent leftovers: the page names a group; the core checks it
+                // is one this proposal lists and re-scans before moving anything.
+                "af-open" => {
+                    let dir = s.agent_files_dir(&pid, &id)?;
+                    let ok = actions::Opener::Dir(dir).command().status()?.success();
+                    let text = if ok {
+                        "열었어요"
+                    } else {
+                        "열지 못했어요"
+                    };
+                    reply(ok, text.into(), None);
+                }
+                "af-trash" => match s.trash_agent_files(&pid, &id) {
+                    Ok(t) => reply(
+                        true,
+                        format!(
+                            "휴지통으로 옮김 · {} · 파일 {}개 (휴지통을 비우면 공간이 확보돼요)",
+                            size(t.bytes as f64),
+                            t.files
+                        ),
+                        None,
+                    ),
+                    Err(e) => reply(false, format!("옮기지 않음 — {e:#}"), None),
+                },
                 "open-fda" => {
                     std::process::Command::new("open")
                         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")

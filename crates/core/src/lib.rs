@@ -12,8 +12,9 @@
 //! tool-native commands from a fixed catalog ([`Warden::run_action`]).
 //!
 //! Each proposal also lists leftovers that coding agents produced, traced
-//! through their session transcripts ([`agentfiles`]). Review only: nothing
-//! in the approve or action paths deletes them.
+//! through their session transcripts ([`agentfiles`]). Nothing in the approve
+//! or action paths touches them; the review window can move one group to the
+//! Trash on request ([`Warden::trash_agent_files`]).
 
 pub mod actions;
 pub mod agentfiles;

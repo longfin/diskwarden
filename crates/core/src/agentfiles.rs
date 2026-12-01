@@ -1,5 +1,7 @@
 //! Find leftover files that coding agents produced, using their session
-//! transcripts as provenance. Read-only: this module never deletes anything.
+//! transcripts as provenance. Scanning is read-only. The one thing that moves
+//! files is [`trash_group`]: on request, for one group, after a fresh scan,
+//! into the system Trash.
 //!
 //! Claude Code keeps one JSONL transcript per session under
 //! `~/.claude/projects/`. Each line carries the session `cwd` and a
@@ -20,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +93,95 @@ pub struct Group {
     pub during_session: usize,
     /// Days since the most recently modified file in the group was touched.
     pub idle_days: f64,
+    /// The files themselves. Only in a fresh scan: never stored in a proposal,
+    /// so nothing can be trashed from a stale list.
+    #[serde(skip)]
+    pub candidates: Vec<PathBuf>,
+}
+
+/// What [`trash_group`] moved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trashed {
+    pub bytes: u64,
+    pub files: usize,
+    /// The group's directory went as one item (it held nothing else).
+    pub whole_dir: bool,
+}
+
+/// True when every entry under `dir` is one of `files` or a plain directory.
+fn holds_only(dir: &Path, files: &HashSet<&Path>) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.into_iter().all(|e| {
+        let Ok(e) = e else { return false };
+        match e.file_type() {
+            Ok(t) if t.is_dir() => holds_only(&e.path(), files),
+            Ok(t) if t.is_file() => files.contains(e.path().as_path()),
+            _ => false, // symlinks and anything unreadable
+        }
+    })
+}
+
+/// Move one group of `report` to the Trash through `trash`, which receives
+/// either the group's directory (when it holds nothing but candidates) or the
+/// candidate files. Refuses a group that is no longer in the scan, or that
+/// was touched within `min_idle_days`.
+pub fn trash_from(
+    report: &Report,
+    path: &str,
+    min_idle_days: f64,
+    trash: &mut dyn FnMut(&[PathBuf]) -> Result<()>,
+) -> Result<Trashed> {
+    let g = report
+        .groups
+        .iter()
+        .find(|g| g.path == path)
+        .context("지금 스캔에서는 후보가 아니에요. 다시 스캔해 보세요")?;
+    if g.idle_days < min_idle_days {
+        bail!(
+            "그 사이에 수정된 파일이 있어요 ({}일 전). 다시 스캔해 보세요",
+            g.idle_days
+        );
+    }
+    // Still regular files (not swapped for links since the scan a moment ago).
+    let files: Vec<PathBuf> = g
+        .candidates
+        .iter()
+        .filter(|p| stat(p).is_some())
+        .cloned()
+        .collect();
+    if files.is_empty() {
+        bail!("옮길 파일이 없어요");
+    }
+    let bytes = files.iter().filter_map(|p| stat(p)).map(|(b, _)| b).sum();
+    let dir = Path::new(&g.path);
+    let set: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+    let whole_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+        && g.project.as_deref() != Some(g.path.as_str())
+        && holds_only(dir, &set);
+    if whole_dir {
+        trash(&[dir.to_path_buf()])?;
+    } else {
+        // One request per batch keeps the command line bounded.
+        for batch in files.chunks(200) {
+            trash(batch)?;
+        }
+    }
+    Ok(Trashed {
+        bytes,
+        files: files.len(),
+        whole_dir,
+    })
+}
+
+/// Re-scan, then move the group at `path` to the system Trash (recoverable;
+/// frees space only once the Trash is emptied).
+pub fn trash_group(path: &str, min_idle_days: f64) -> Result<Trashed> {
+    let report = scan_local()?;
+    trash_from(&report, path, min_idle_days, &mut |paths| {
+        trash::delete_all(paths).map_err(|e| anyhow::anyhow!("휴지통으로 옮기지 못했어요: {e}"))
+    })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -456,6 +547,7 @@ fn groups(project: Option<&Path>, base: &Path, found: Vec<Found>, now_s: i64) ->
                     .filter(|f| f.evidence == Evidence::DuringSession)
                     .count(),
                 idle_days: ((now_s - newest).max(0) as f64 / 8640.0).round() / 10.0,
+                candidates: fs.into_iter().map(|f| f.path).collect(),
             }
         })
         .collect()
@@ -630,6 +722,7 @@ mod tests {
             written: 0,
             during_session: 1,
             idle_days,
+            candidates: vec![],
         };
         let r = Report {
             groups: vec![
@@ -645,6 +738,17 @@ mod tests {
         let paths: Vec<_> = l.groups.iter().map(|g| g.label()).collect();
         assert_eq!(paths, ["/r → a", "/r → b"]);
         assert_eq!((l.bytes, l.files, l.more), (1_030_000_000, 3, 1));
+    }
+
+    /// Puts a temp directory in the real Trash: run by hand with `--ignored`.
+    #[test]
+    #[ignore]
+    fn real_trash_takes_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("diskwarden-trash-test");
+        write(&dir.join("a.bin"), "x");
+        trash::delete_all([&dir]).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -750,6 +854,37 @@ mod tests {
         assert_eq!(r.groups[0].project.as_deref(), Some(top.to_str().unwrap()));
         assert_eq!(r.groups[1].project, None);
         assert_eq!((r.projects, r.files, r.bytes), (1, 6, 16));
+
+        // Trash: `outs/` holds only candidates, so it goes as one directory;
+        // `logs` likewise; a single file goes as itself. Nothing is touched
+        // when the group was modified too recently or is not in the scan.
+        let mut moved: Vec<Vec<PathBuf>> = vec![];
+        let mut fake = |p: &[PathBuf]| {
+            moved.push(p.to_vec());
+            Ok(())
+        };
+        let outs = r.groups[0].path.clone();
+        assert!(trash_from(&r, &outs, 1.0, &mut fake).is_err(), "too fresh");
+        assert!(trash_from(&r, "/no/such/group", 0.0, &mut fake).is_err());
+        let t = trash_from(&r, &outs, 0.0, &mut fake).unwrap();
+        assert_eq!((t.bytes, t.files, t.whole_dir), (6, 2, true));
+        let t = trash_from(&r, &r.groups[3].path, 0.0, &mut fake).unwrap();
+        assert_eq!((t.bytes, t.files, t.whole_dir), (1, 1, false));
+        // A stray non-candidate keeps the directory and sends the files only.
+        write(&top.join("outs/.keep"), "");
+        let t = trash_from(&r, &outs, 0.0, &mut fake).unwrap();
+        assert!(!t.whole_dir);
+        assert_eq!(
+            moved,
+            vec![
+                vec![top.join("outs")],
+                vec![top.join("notes.md")],
+                vec![
+                    top.join("outs").join("run1").join("a.bin"),
+                    top.join("outs").join("run2").join("b.bin")
+                ],
+            ]
+        );
 
         // Without a session covering their mtime, only recorded writes remain.
         let idle = Index {
