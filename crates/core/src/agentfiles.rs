@@ -142,6 +142,7 @@ impl Report {
         let mut groups = self.groups;
         groups.retain(|g| g.bytes as f64 >= min_mb * 1e6 && g.idle_days >= min_idle_days);
         let more = groups.len().saturating_sub(max_groups);
+        // `more` and the totals describe everything that passed the filter.
         let (bytes, files) = groups
             .iter()
             .fold((0, 0), |(b, f), g| (b + g.bytes, f + g.files));
@@ -355,6 +356,7 @@ fn untracked(top: &Path) -> Option<(Vec<PathBuf>, bool)> {
         }
     }
     // Ignored: whole directories come back collapsed (`outs/`).
+    let mut walked: Option<PathBuf> = None;
     for rel in list(&[
         "ls-files",
         "-z",
@@ -364,14 +366,19 @@ fn untracked(top: &Path) -> Option<(Vec<PathBuf>, bool)> {
         "--directory",
     ])? {
         let p = join_rel(top, &rel);
+        // An untracked directory whose files are all ignored by pattern
+        // (`*.log`) comes back collapsed, then again level by level and file
+        // by file. The walk of the first entry already covered those.
+        if walked.as_ref().is_some_and(|w| p.starts_with(w)) {
+            continue;
+        }
         if rel.ends_with('/') {
             walk(&p, &mut out, &mut budget);
+            walked = Some(p);
         } else {
             out.push(p);
         }
     }
-    // An untracked directory whose files are all ignored by pattern (`*.log`)
-    // comes back both collapsed and file by file.
     out.sort();
     out.dedup();
     Some((out, budget == 0))
@@ -489,7 +496,9 @@ pub fn scan(idx: &Index, exclude: &[PathBuf]) -> Result<Report> {
         // file whose only repository is that one counts as outside any.
         let mut top = p.parent().and_then(|d| toplevel(d, &mut cache));
         if top.is_some() && top.as_deref() == home.as_deref() {
-            let tracked = ["ls-files", "--error-unmatch", "--"].map(OsStr::new);
+            // Literal: `[id].tsx` must not match a tracked `i.tsx` as a glob.
+            let tracked =
+                ["--literal-pathspecs", "ls-files", "--error-unmatch", "--"].map(OsStr::new);
             if git(&p, &tracked).is_some() {
                 continue; // a dotfile the person has since committed
             }
@@ -689,7 +698,7 @@ mod tests {
         write(&repo.join("notes.md"), "n"); // untracked, written by the agent
         // Ignored by pattern: git lists `logs/` and each file; count them once.
         write(&repo.join("logs/a.log"), "l1");
-        write(&repo.join("logs/b.log"), "l2");
+        write(&repo.join("logs/deep/b.log"), "l2");
         write(&repo.join(".env"), "SECRET=1"); // hidden: no mtime inference
         // A nested checkout inside an ignored directory: its tracked files
         // belong to it, whether touched during a session or written by the agent.

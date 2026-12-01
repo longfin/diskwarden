@@ -2,6 +2,8 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -126,6 +128,9 @@ pub enum ScanStage {
     /// Mole is done; the LLM is judging the plan.
     Judge,
 }
+
+/// How long a proposal waits for the agent-files scan after the judgment.
+const AGENT_FILES_WAIT: Duration = Duration::from_secs(60);
 
 pub struct Warden {
     pub cfg: Config,
@@ -397,7 +402,10 @@ impl Warden {
         // Deterministic: these paths never reach the LLM.
         let agent_scan = self.cfg.agent_files.enabled.then(|| {
             let cfg = self.cfg.agent_files.clone();
-            std::thread::spawn(move || agentfiles::review(&cfg))
+            let (tx, rx) = mpsc::channel();
+            // Detached: if it outlives the wait below, its result is dropped.
+            std::thread::spawn(move || tx.send(agentfiles::review(&cfg)));
+            rx
         });
         let digest = mole.scan_with(&mut |name| progress(ScanStage::Mole(name.to_string())))?;
         save_json(
@@ -420,9 +428,11 @@ impl Warden {
         let mut judgment = judge::apply_guards(llm, judge::rules(&digest));
         judge::ground_sizes(&mut judgment, &digest);
         let agent_files = agent_scan
-            .and_then(|h| {
-                h.join()
-                    .inspect_err(|_| self.log("agent-files scan panicked, skipped"))
+            .and_then(|rx| {
+                // Normally done long before Mole. A scan stuck on a dead
+                // mount (or one that panicked) must not hold the proposal.
+                rx.recv_timeout(AGENT_FILES_WAIT)
+                    .inspect_err(|e| self.log(&format!("agent-files scan skipped: {e}")))
                     .ok()
             })
             .and_then(|r| {
@@ -434,7 +444,8 @@ impl Warden {
                     .iter()
                     .for_each(|n| self.log(&format!("agent-files: {n}")))
             })
-            .filter(|l| !l.groups.is_empty());
+            // Notes alone are worth showing: they say the list is incomplete.
+            .filter(|l| !l.groups.is_empty() || !l.notes.is_empty());
         let t = now();
         let p = Proposal {
             id: format!(
