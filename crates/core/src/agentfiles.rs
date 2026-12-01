@@ -106,6 +106,8 @@ pub struct Trashed {
     pub files: usize,
     /// The group's directory went as one item (it held nothing else).
     pub whole_dir: bool,
+    /// Why it stopped early; `files` and `bytes` then cover what did move.
+    pub failed: Option<String>,
 }
 
 /// True when every entry under `dir` is one of `files` or a plain directory.
@@ -117,7 +119,10 @@ fn holds_only(dir: &Path, files: &HashSet<&Path>) -> bool {
         let Ok(e) = e else { return false };
         match e.file_type() {
             Ok(t) if t.is_dir() => holds_only(&e.path(), files),
-            Ok(t) if t.is_file() => files.contains(e.path().as_path()),
+            // Finder's own bookkeeping, recreated on demand.
+            Ok(t) if t.is_file() => {
+                e.file_name() == ".DS_Store" || files.contains(e.path().as_path())
+            }
             _ => false, // symlinks and anything unreadable
         }
     })
@@ -125,12 +130,14 @@ fn holds_only(dir: &Path, files: &HashSet<&Path>) -> bool {
 
 /// Move one group of `report` to the Trash through `trash`, which receives
 /// either the group's directory (when it holds nothing but candidates) or the
-/// candidate files. Refuses a group that is no longer in the scan, or that
-/// was touched within `min_idle_days`.
+/// candidate files. Refuses a group that is no longer in the scan, that was
+/// touched within `min_idle_days`, or that now holds more files than the
+/// `shown_files` the person was looking at.
 pub fn trash_from(
     report: &Report,
     path: &str,
     min_idle_days: f64,
+    shown_files: usize,
     trash: &mut dyn FnMut(&[PathBuf]) -> Result<()>,
 ) -> Result<Trashed> {
     let g = report
@@ -144,44 +151,89 @@ pub fn trash_from(
             g.idle_days
         );
     }
+    if g.files > shown_files {
+        bail!(
+            "후보가 {shown_files}개에서 {}개로 늘었어요. 다시 스캔해서 확인해 주세요",
+            g.files
+        );
+    }
     // Still regular files (not swapped for links since the scan a moment ago).
-    let files: Vec<PathBuf> = g
+    let files: Vec<(PathBuf, u64)> = g
         .candidates
         .iter()
-        .filter(|p| stat(p).is_some())
-        .cloned()
+        .filter_map(|p| Some((p.clone(), stat(p)?.0)))
         .collect();
     if files.is_empty() {
         bail!("옮길 파일이 없어요");
     }
-    let bytes = files.iter().filter_map(|p| stat(p)).map(|(b, _)| b).sum();
     let dir = Path::new(&g.path);
-    let set: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
-    let whole_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
-        && g.project.as_deref() != Some(g.path.as_str())
+    let set: HashSet<&Path> = files.iter().map(|(p, _)| p.as_path()).collect();
+    // Only inside a repository: a loose group's directory can be a place like
+    // ~/Desktop that merely happens to hold nothing else right now.
+    let whole_dir = g.project.as_deref().is_some_and(|p| p != g.path)
+        && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
         && holds_only(dir, &set);
+    let mut done = Trashed {
+        bytes: 0,
+        files: 0,
+        whole_dir,
+        failed: None,
+    };
     if whole_dir {
         trash(&[dir.to_path_buf()])?;
-    } else {
-        // One request per batch keeps the command line bounded.
-        for batch in files.chunks(200) {
-            trash(batch)?;
+        done.files = files.len();
+        done.bytes = files.iter().map(|(_, b)| b).sum();
+        return Ok(done);
+    }
+    // One request per batch keeps the command line bounded.
+    for batch in files.chunks(200) {
+        let paths: Vec<PathBuf> = batch.iter().map(|(p, _)| p.clone()).collect();
+        let result = trash(&paths);
+        // Count what actually left, whatever the call reported: a failed
+        // batch may still have moved some of its files.
+        for (_, bytes) in batch.iter().filter(|(p, _)| stat(p).is_none()) {
+            done.files += 1;
+            done.bytes += bytes;
+        }
+        if let Err(e) = result {
+            if done.files == 0 {
+                return Err(e);
+            }
+            done.failed = Some(format!("{e:#}"));
+            break;
         }
     }
-    Ok(Trashed {
-        bytes,
-        files: files.len(),
-        whole_dir,
-    })
+    Ok(done)
+}
+
+/// The system Trash. On macOS Finder does it, which keeps "Put Back"; when
+/// Finder can't be asked (automation not allowed), the file manager API does
+/// it instead, without that menu item on some systems.
+fn system_trash(paths: &[PathBuf]) -> Result<()> {
+    let Err(first) = trash::delete_all(paths) else {
+        return Ok(());
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let left: Vec<&PathBuf> = paths
+            .iter()
+            .filter(|p| p.symlink_metadata().is_ok())
+            .collect();
+        let mut ctx = trash::TrashContext::default();
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+        if left.is_empty() || ctx.delete_all(left).is_ok() {
+            return Ok(());
+        }
+    }
+    bail!("휴지통으로 옮기지 못했어요: {first}")
 }
 
 /// Re-scan, then move the group at `path` to the system Trash (recoverable;
 /// frees space only once the Trash is emptied).
-pub fn trash_group(path: &str, min_idle_days: f64) -> Result<Trashed> {
+pub fn trash_group(path: &str, min_idle_days: f64, shown_files: usize) -> Result<Trashed> {
     let report = scan_local()?;
-    trash_from(&report, path, min_idle_days, &mut |paths| {
-        trash::delete_all(paths).map_err(|e| anyhow::anyhow!("휴지통으로 옮기지 못했어요: {e}"))
-    })
+    trash_from(&report, path, min_idle_days, shown_files, &mut system_trash)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -864,27 +916,45 @@ mod tests {
             Ok(())
         };
         let outs = r.groups[0].path.clone();
-        assert!(trash_from(&r, &outs, 1.0, &mut fake).is_err(), "too fresh");
-        assert!(trash_from(&r, "/no/such/group", 0.0, &mut fake).is_err());
-        let t = trash_from(&r, &outs, 0.0, &mut fake).unwrap();
+        assert!(
+            trash_from(&r, &outs, 1.0, 9, &mut fake).is_err(),
+            "too fresh"
+        );
+        assert!(trash_from(&r, "/no/such/group", 0.0, 9, &mut fake).is_err());
+        assert!(trash_from(&r, &outs, 0.0, 1, &mut fake).is_err(), "grew");
+        write(&top.join("outs").join(".DS_Store"), "finder"); // doesn't count
+        let t = trash_from(&r, &outs, 0.0, 2, &mut fake).unwrap();
         assert_eq!((t.bytes, t.files, t.whole_dir), (6, 2, true));
-        let t = trash_from(&r, &r.groups[3].path, 0.0, &mut fake).unwrap();
-        assert_eq!((t.bytes, t.files, t.whole_dir), (1, 1, false));
         // A stray non-candidate keeps the directory and sends the files only.
-        write(&top.join("outs/.keep"), "");
-        let t = trash_from(&r, &outs, 0.0, &mut fake).unwrap();
+        // (The fake moves nothing, so nothing is counted as moved.)
+        write(&top.join("outs").join("keep.txt"), "");
+        let t = trash_from(&r, &outs, 0.0, 2, &mut fake).unwrap();
+        assert_eq!((t.files, t.whole_dir, t.failed), (0, false, None));
+        // Outside a repository, never the containing directory.
+        let t = trash_from(&r, &r.groups[1].path, 0.0, 1, &mut fake).unwrap();
         assert!(!t.whole_dir);
+        let a = top.join("outs").join("run1").join("a.bin");
+        let b = top.join("outs").join("run2").join("b.bin");
         assert_eq!(
             moved,
             vec![
                 vec![top.join("outs")],
-                vec![top.join("notes.md")],
-                vec![
-                    top.join("outs").join("run1").join("a.bin"),
-                    top.join("outs").join("run2").join("b.bin")
-                ],
+                vec![a.clone(), b.clone()],
+                vec![std::fs::canonicalize(&loose).unwrap()],
             ]
         );
+        // A batch that fails after moving part of it reports that part.
+        let mut half = |p: &[PathBuf]| {
+            std::fs::remove_file(&p[0])?;
+            bail!("finder said no")
+        };
+        let t = trash_from(&r, &outs, 0.0, 2, &mut half).unwrap();
+        assert_eq!((t.files, t.bytes), (1, 4));
+        assert!(t.failed.is_some_and(|e| e.contains("finder said no")));
+        assert!(!a.exists() && b.exists());
+        // Nothing moved at all is a plain error.
+        let mut none = |_: &[PathBuf]| bail!("no");
+        assert!(trash_from(&r, &outs, 0.0, 2, &mut none).is_err());
 
         // Without a session covering their mtime, only recorded writes remain.
         let idle = Index {
