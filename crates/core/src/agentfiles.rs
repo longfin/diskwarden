@@ -113,11 +113,20 @@ pub struct Trashed {
     pub failed: Option<String>,
 }
 
-/// True only on git's positive answer that it does not track `file`: the
-/// listing succeeds and is empty. Any failure (no git, a timeout, a broken
-/// index) is not an answer.
+/// True only on git's positive answer that it does not track `file`: status
+/// reports it as untracked (`??`) or ignored (`!!`). Silence is not an answer
+/// (a tracked file prints nothing, and so does one whose directory was
+/// renamed in case only), and neither is a failure.
 fn surely_untracked(file: &Path) -> bool {
-    git(file, &["--literal-pathspecs", "ls-files", "-z", "--"]).is_some_and(|o| o.is_empty())
+    let args = [
+        "--literal-pathspecs",
+        "status",
+        "--porcelain",
+        "-z",
+        "--ignored",
+        "--",
+    ];
+    git(file, &args).is_some_and(|o| o.starts_with(b"?? ") || o.starts_with(b"!! "))
 }
 
 /// True when every entry under `dir` is one of `files`, a plain directory,
