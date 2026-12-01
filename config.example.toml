@@ -24,3 +24,9 @@ roots = ["~"]
 search_depth = 3
 patterns = ["/.claude/worktrees/", "/.codex/worktrees/", "/.cursor/worktrees/"]
 min_idle_days = 3
+
+[agent_files]               # leftovers traced through Claude Code session transcripts (listed, never deleted)
+enabled = true
+min_mb = 50.0               # hide groups smaller than this
+min_idle_days = 14.0        # hide groups touched more recently than this
+max_groups = 8

@@ -10,8 +10,13 @@
 //!
 //! Besides the all-or-nothing Mole plan, [`actions`] offers per-item,
 //! tool-native commands from a fixed catalog ([`Warden::run_action`]).
+//!
+//! Each proposal also lists leftovers that coding agents produced, traced
+//! through their session transcripts ([`agentfiles`]). Review only: nothing
+//! in the approve or action paths deletes them.
 
 pub mod actions;
+pub mod agentfiles;
 pub mod config;
 pub mod disk;
 pub mod judge;
@@ -25,4 +30,4 @@ pub mod warden;
 pub mod worktrees;
 
 pub use config::Config;
-pub use warden::{Proposal, Status, TickOutcome, Warden};
+pub use warden::{Proposal, ScanStage, Status, TickOutcome, Warden};

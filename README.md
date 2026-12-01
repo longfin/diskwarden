@@ -153,9 +153,19 @@ diskwarden run <action>         # preview → confirm → run
 diskwarden approve [id]         # run the full Mole plan (re-verified first)
 diskwarden worktrees [--clean]  # list leftover agent worktrees / remove the safe ones
 diskwarden reject [id] · show [id] · status · tray
+diskwarden agent-files        # list agent leftovers (never deletes)
 ```
 Config: copy [`config.example.toml`](config.example.toml) to `~/.config/diskwarden/config.toml` (Windows: `%APPDATA%`).
 State: `~/.local/state/diskwarden` (Windows: `%LOCALAPPDATA%`). Override with `DISKWARDEN_CONFIG` / `DISKWARDEN_STATE`.
+
+## Agent leftovers
+`diskwarden agent-files` lists files that coding agents appear to have left behind, grouped by project, using Claude Code session transcripts (`~/.claude/projects/**/*.jsonl`) as provenance. It only lists; it never deletes.
+
+- Candidates: files git does not track (untracked, plus ignored directories). Dependency and build output such as `node_modules`, `target` and `dist` is Mole's territory and is skipped.
+- **Recorded** (기록 확인): a transcript shows the agent creating the file with `Write`. Files outside a repository are listed only with this evidence.
+- **Modified during a session** (세션 중 수정 추정): the file was last modified while a session was active in that repository. This is an inference meant to catch output created through the shell, so files a person added during a session can show up too. It is not applied to hidden files (`.env` and the like).
+- Options: `--min-mb`, `--min-idle-days`, `--top`, `--json`. Codex sessions are not read.
+- Proposals created by `tick` carry the same candidates in an "에이전트 산출물 후보" section (report and review window). By default only groups of 50MB or more that have been idle for over 14 days are shown; change this under `[agent_files]`. Paths are not sent to the LLM judge, and neither `approve` nor one-off actions delete these files.
 
 ## Layout
 ```
@@ -165,6 +175,7 @@ crates/core   diskwarden-core (library)
   mole.rs       Mole adapter: runs `mo clean` (dry run and real), parses the dry run
   judge.rs      LLM judgment, hard rules, guard merge, size grounding
   actions.rs    one-off action catalog and relevance matching
+  agentfiles.rs agent leftovers traced through session transcripts (read-only)
   probe.rs      read-only estimates of what each action would free
   worktrees.rs  agent worktree discovery and safety checks
   warden.rs     tick, proposals, execution (with re-verification), action runs, tray detection
