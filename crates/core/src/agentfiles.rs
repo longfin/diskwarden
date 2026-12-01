@@ -16,15 +16,15 @@
 //!   active in that repository ([`Evidence::DuringSession`], an inference).
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::UNIX_EPOCH;
+use std::process::Command;
+use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::config::AgentFilesConfig;
-use crate::util::now;
+use crate::util::{now, run_with_timeout};
 
 /// Lines further apart than this belong to separate bursts of activity.
 const GAP_S: i64 = 30 * 60;
@@ -32,6 +32,7 @@ const GAP_S: i64 = 30 * 60;
 const SLACK_S: i64 = 120;
 /// Give up walking ignored directories of one repository after this many files.
 const MAX_WALK: usize = 100_000;
+const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Dependency and build output: regenerable, and Mole's territory, not ours.
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -262,15 +263,10 @@ pub fn index(root: &Path) -> Index {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
-    // Plain `output()`: these are local, bounded listings, and the polling
-    // timeout helper would add a fixed delay to each of the many calls.
-    let o = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut c = Command::new("git");
+    c.arg("-C").arg(dir).args(args);
+    // Bounded: a listing stuck on a dead mount or a hook must not stall the scan.
+    let o = run_with_timeout(c, GIT_TIMEOUT).ok()?;
     o.status.success().then_some(o.stdout)
 }
 
@@ -301,6 +297,11 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>, budget: &mut usize) {
+    // A nested repository or worktree is its own project: its files are
+    // judged against its own index, never as this repository's leftovers.
+    if dir.join(".git").exists() {
+        return;
+    }
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -320,8 +321,9 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>, budget: &mut usize) {
     }
 }
 
-/// Files under `top` that git does not track, minus dependency/build output.
-fn untracked(top: &Path) -> Option<Vec<PathBuf>> {
+/// Files under `top` that git does not track, minus dependency/build output,
+/// and whether the walk of ignored directories ran out of budget.
+fn untracked(top: &Path) -> Option<(Vec<PathBuf>, bool)> {
     let list = |args: &[&str]| -> Option<Vec<String>> {
         let o = git(top, args)?;
         Some(
@@ -356,7 +358,7 @@ fn untracked(top: &Path) -> Option<Vec<PathBuf>> {
             out.push(p);
         }
     }
-    Some(out)
+    Some((out, budget == 0))
 }
 
 fn merge(mut v: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
@@ -467,7 +469,13 @@ pub fn scan(idx: &Index, exclude: &[PathBuf]) -> Result<Report> {
         if excluded(&p) {
             continue;
         }
-        match p.parent().and_then(|d| toplevel(d, &mut cache)) {
+        // A dotfiles repository at $HOME is never listed (see below), so a
+        // file whose only repository is that one counts as outside any.
+        let top = p
+            .parent()
+            .and_then(|d| toplevel(d, &mut cache))
+            .filter(|t| home.as_deref() != Some(t.as_path()));
+        match top {
             Some(top) => {
                 repos.entry(top).or_default();
                 written.insert(p);
@@ -496,12 +504,18 @@ pub fn scan(idx: &Index, exclude: &[PathBuf]) -> Result<Report> {
         if excluded(&top) || home.as_deref() == Some(top.as_path()) {
             continue;
         }
-        let Some(files) = untracked(&top) else {
+        let Some((files, truncated)) = untracked(&top) else {
             report
                 .notes
                 .push(format!("could not list {}", top.display()));
             continue;
         };
+        if truncated {
+            report.notes.push(format!(
+                "{}: stopped after {MAX_WALK} files in ignored directories, totals are a lower bound",
+                top.display()
+            ));
+        }
         let bursts = merge(bursts);
         let found: Vec<Found> = files
             .into_iter()
@@ -642,7 +656,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         let cfg = tmp.path().join("claude");
-        write(&repo.join(".gitignore"), "outs/\nnode_modules/\n.env\n");
+        write(
+            &repo.join(".gitignore"),
+            "outs/\nnode_modules/\n.env\nclones/\n",
+        );
         write(&repo.join("src/main.rs"), "fn main() {}");
         run(&repo, &["init", "-q"]);
         run(&repo, &["add", "."]);
@@ -651,6 +668,13 @@ mod tests {
         write(&repo.join("node_modules/x/index.js"), "x"); // dependency: skipped
         write(&repo.join("notes.md"), "n"); // untracked, written by the agent
         write(&repo.join(".env"), "SECRET=1"); // hidden: no mtime inference
+        // A nested checkout inside an ignored directory: its tracked files
+        // belong to it, whether touched during a session or written by the agent.
+        let nested = repo.join("clones/other");
+        write(&nested.join("tracked.rs"), "tracked");
+        write(&nested.join("also.rs"), "tracked too");
+        run(&nested, &["init", "-q"]);
+        run(&nested, &["add", "."]);
         write(&cfg.join("projects/p/memory/m.md"), "m"); // agent config: excluded
         let loose = tmp.path().join("scratch/tmp.txt"); // outside any repository
         write(&loose, "loose");
@@ -660,6 +684,7 @@ mod tests {
             written: HashSet::from([
                 repo.join("notes.md"),
                 repo.join("src/main.rs"), // tracked: never a candidate
+                nested.join("tracked.rs"),
                 cfg.join("projects/p/memory/m.md"),
                 loose.clone(),
                 tmp.path().join("gone.txt"),

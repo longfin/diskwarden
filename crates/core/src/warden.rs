@@ -420,7 +420,11 @@ impl Warden {
         let mut judgment = judge::apply_guards(llm, judge::rules(&digest));
         judge::ground_sizes(&mut judgment, &digest);
         let agent_files = agent_scan
-            .and_then(|h| h.join().ok())
+            .and_then(|h| {
+                h.join()
+                    .inspect_err(|_| self.log("agent-files scan panicked, skipped"))
+                    .ok()
+            })
             .and_then(|r| {
                 r.inspect_err(|e| self.log(&format!("agent-files scan skipped: {e:#}")))
                     .ok()
