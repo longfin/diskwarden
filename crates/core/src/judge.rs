@@ -83,13 +83,15 @@ review_only 항목은 Mole이 지우지 않고 사람 검토를 권하는 큰 �
    - 휴지통 비우기, 메일/메시지 등 사용자 데이터로 보이는 항목, 혹은 지금 쓰는 앱의
      캐시를 날려서 큰 비용(재다운로드 수 GB, 로그인 풀림 등)이 생기면 risks에 적고,
      high 위험이 있으면 hold.
-2. summary_ko: 사용자에게 보낼 3~5문장 한국어 요약 (얼마나 확보, 무엇이 큰지, 주의점).
+2. summary_ko: 사용자에게 보낼 2~3문장 한국어 요약 (얼마나 확보, 무엇이 큰지, 주의점).
 3. risks: 주의할 항목들.
 4. manual_suggestions: review_only와 디스크 성장 추세를 보고 사람이 직접 하면 좋을 조치.
    `how`는 사람이 읽을 안내 문장이다. 이 시스템은 절대 실행하지 않는다.
    title에는 해당 review_only 항목의 영문 이름(예: "Docker storage")을 포함하라.
    est_gb는 쓰지 마라(시스템이 Mole 수치로 채운다).
 경로나 숫자를 새로 만들어내지 말고 입력에 있는 정보만 근거로 써라.
+짧게 써라: risks는 중요한 순으로 최대 4개, manual_suggestions는 최대 3개,
+각 why와 how는 한 문장. (응답 길이가 곧 스캔 대기 시간이다.)
 
 입력:
 "#;
@@ -205,6 +207,19 @@ pub fn rules(d: &Digest) -> Judgment {
     }
 }
 
+/// Run the judge as a bare model call. Without these, `claude -p` loads the
+/// person's whole setup (MCP servers, plugins, skills, CLAUDE.md) into every
+/// judgment: measured at ~500k input tokens and ~15s extra per scan.
+const LEAN: &[&str] = &[
+    "--safe-mode",
+    "--strict-mcp-config",
+    "--system-prompt",
+    // Without this the model sometimes drafts the answer as prose first and
+    // then submits it, paying for the output twice.
+    "You are the judgment step of a disk-hygiene agent. Do not write any prose, draft or \
+     explanation: your first and only action is to submit the structured output, exactly once.",
+];
+
 /// Ask Claude Code headless (`claude -p`, no tools) for a structured judgment.
 /// `Err` carries a human-readable reason; callers fall back to [`rules`].
 pub fn llm(d: &Digest, disk: &DiskInfo, cfg: &Config, cwd: &Path) -> Result<Judgment, String> {
@@ -220,22 +235,32 @@ pub fn llm(d: &Digest, disk: &DiskInfo, cfg: &Config, cwd: &Path) -> Result<Judg
         })
         .ok_or("claude CLI not found")?;
     let payload = json!({"disk": disk, "mole_plan": d});
-    let mut cmd = Command::new(claude);
-    cmd.current_dir(cwd).args([
-        "-p",
-        &format!("{PROMPT}{payload}"),
-        "--tools",
-        "", // judgment only: no file/shell access
-        "--output-format",
-        "json",
-        "--json-schema",
-        &schema().to_string(),
-        "--no-session-persistence",
-        "--model",
-        &cfg.llm.model,
-    ]);
-    let out = run_with_timeout(cmd, Duration::from_secs(cfg.llm.timeout_seconds))
-        .map_err(|e| e.to_string())?;
+    let run = |lean: bool| {
+        let mut cmd = Command::new(&claude);
+        cmd.current_dir(cwd).args([
+            "-p",
+            &format!("{PROMPT}{payload}"),
+            "--tools",
+            "", // judgment only: no file/shell access
+            "--output-format",
+            "json",
+            "--json-schema",
+            &schema().to_string(),
+            "--no-session-persistence",
+            "--model",
+            &cfg.llm.model,
+        ]);
+        if lean {
+            cmd.args(LEAN);
+        }
+        run_with_timeout(cmd, Duration::from_secs(cfg.llm.timeout_seconds))
+            .map_err(|e| e.to_string())
+    };
+    let mut out = run(true)?;
+    // A Claude Code too old for the lean flags rejects them outright.
+    if !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("unknown option") {
+        out = run(false)?;
+    }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut j = parse_llm_output(&stdout)
         .ok_or_else(|| format!("unusable llm output: {}", head(&stdout)))?;

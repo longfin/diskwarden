@@ -2,9 +2,10 @@
 //! in the review window (`diskwarden ui`). The page talks to Rust only via
 //! `window.ipc.postMessage({cmd, id})`; Rust answers with `__ms.done(...)`.
 use crate::actions::{Match, Risk, display, find, opener};
+use crate::agentfiles::{Group, Leftovers};
 use crate::disk::Growth;
 use crate::judge::{Judgment, Severity, Verdict, review_item};
-use crate::util::gb;
+use crate::util::{gb, size};
 use crate::warden::{ActionDone, Proposal, Status, verdict_str};
 use crate::worktrees::{ID_PREFIX, Lock, Worktree};
 
@@ -135,6 +136,68 @@ fn est_span(m: &Match) -> String {
     format!(r#"<span class="est">{label}</span>"#)
 }
 
+const LEFTOVERS_TITLE: &str = "에이전트 산출물 후보";
+const LEFTOVERS_NOTE: &str = "세션 기록 기반, 자동 삭제 안 함";
+
+fn leftovers_scope(l: &Leftovers) -> String {
+    format!(
+        "{}일 넘게 손대지 않은 것만 · 합계 {} · 파일 {}개",
+        l.min_idle_days,
+        size(l.bytes as f64),
+        l.files
+    )
+}
+
+fn group_detail(g: &Group) -> String {
+    format!(
+        "파일 {}개 · 기록 확인 {} / 세션 중 수정 추정 {} · {}일 전 수정",
+        g.files, g.written, g.during_session, g.idle_days
+    )
+}
+
+fn leftovers_more(l: &Leftovers) -> Option<String> {
+    (l.more > 0).then(|| format!("외 {}개 그룹: `diskwarden agent-files`", l.more))
+}
+
+fn leftovers_md(l: &Leftovers) -> Vec<String> {
+    let mut v = vec![
+        String::new(),
+        format!("## {LEFTOVERS_TITLE} ({LEFTOVERS_NOTE})"),
+        format!("- {}", leftovers_scope(l)),
+    ];
+    v.extend(l.groups.iter().map(|g| {
+        format!(
+            "- **{}** `{}` — {}",
+            size(g.bytes as f64),
+            g.label(),
+            group_detail(g)
+        )
+    }));
+    v.extend(leftovers_more(l).map(|m| format!("- {m}")));
+    v
+}
+
+fn leftovers_html(l: &Leftovers) -> String {
+    let items: String = l
+        .groups
+        .iter()
+        .map(|g| {
+            format!(
+                "<li><b class=num>{}</b> <code>{}</code><div class=dim>{}</div></li>",
+                size(g.bytes as f64),
+                esc(&g.label()),
+                esc(&group_detail(g))
+            )
+        })
+        .chain(leftovers_more(l).map(|m| format!("<li class=dim>{}</li>", inline(&m))))
+        .collect();
+    format!(
+        "<h2>{LEFTOVERS_TITLE} <span class=dim>({LEFTOVERS_NOTE})</span></h2>\
+         <div class=card><div class=dim>{}</div><ul>{items}</ul></div>",
+        esc(&leftovers_scope(l))
+    )
+}
+
 pub fn markdown(p: &Proposal, actions: &[Match]) -> String {
     let (j, d) = (&p.judgment, &p.digest);
     let mut l = vec![
@@ -213,6 +276,9 @@ pub fn markdown(p: &Proposal, actions: &[Match]) -> String {
                 .collect();
             format!("- **{}**{est}: {} — {}{runs}", s.title, s.how, s.why)
         }));
+    }
+    if let Some(a) = &p.agent_files {
+        l.extend(leftovers_md(a));
     }
     l.extend([
         String::new(),
@@ -297,6 +363,8 @@ code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:12px}
 .plan-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px}
 .toast{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none}
 .toast.show{opacity:.95}
+.toast.busy::before{content:"";display:inline-block;width:11px;height:11px;margin-right:8px;vertical-align:-1px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
 @media (max-width:560px){summary{grid-template-columns:1fr auto}.bar,summary .dim{display:none}.act{grid-template-columns:1fr}.act .btns{grid-row:auto;grid-column:1}}
 "#;
 
@@ -305,8 +373,11 @@ const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelect
 let busy=false, seq=0; const pending={};
 function send(cmd,id,cb){ if(busy) return; busy=true; setBusy(true); const req=++seq; pending[req]=cb; window.ipc.postMessage(JSON.stringify({req,cmd,id})); }
 function setBusy(b){ $$('button[data-cmd]').forEach(x=>{ if(!x.dataset.locked) x.disabled=b; }); }
-function toast(t){ const el=$('.toast'); el.textContent=t; el.classList.add('show'); setTimeout(()=>el.classList.remove('show'),2600); }
-window.__ms={ done(req,ok,text,freed){ busy=false; setBusy(false); const cb=pending[req]; delete pending[req]; if(cb) cb(ok,text,freed); },
+// `sticky` keeps the toast (with a spinner) until the next toast replaces it.
+let toastTimer=0;
+function toast(t,sticky){ const el=$('.toast'); clearTimeout(toastTimer); el.textContent=t; el.classList.toggle('busy',!!sticky); el.classList.add('show');
+  if(!sticky) toastTimer=setTimeout(()=>el.classList.remove('show'),2600); }
+window.__ms={ progress(t){ if(busy) toast(t,true); }, done(req,ok,text,freed){ busy=false; setBusy(false); const cb=pending[req]; delete pending[req]; if(cb) cb(ok,text,freed); },
   free(t){ const el=$('#free'); if(el) el.textContent=t; },
   // Re-probed after a run: drop cards with nothing left, refresh estimates.
   keep(list){ const m=new Map(list);
@@ -379,7 +450,7 @@ __ms.wts=html=>{ const box=$('#wts'); if(!box) return; box.innerHTML=html;
 // rmwt-all reports each removal as [path, freed].
 __ms.removed=list=>list.forEach(([p,freed])=>{ const row=$$('#wt-safe .act').find(r=>r.dataset.id===p); if(row) finish(row,freed); });
 $$('[data-cmd=open-fda]').forEach(b=>b.onclick=()=>send('open-fda','',(ok,t)=>toast(t)));
-const rescan=$('#rescan'); if(rescan) rescan.onclick=()=>{ rescan.textContent='스캔 중… (몇 분 걸려요)'; send('rescan','',(ok,t)=>{ rescan.textContent='다시 스캔'; toast(t); }); };
+const rescan=$('#rescan'); if(rescan) rescan.onclick=()=>{ rescan.textContent='스캔 중… (1분쯤 걸려요)'; toast('스캔 중…',true); send('rescan','',(ok,t)=>{ rescan.textContent='다시 스캔'; toast(t); }); };
 const ack=$('#ack'), approve=$('#approve');
 if(ack&&approve){ approve.dataset.locked='1'; approve.disabled=true; ack.onchange=()=>{ approve.disabled=!ack.checked; approve.dataset.locked=ack.checked?'':'1'; }; }
 if(approve){ const label=approve.textContent; approve.onclick=()=>arm(approve,label,()=>{ approve.textContent='재검증 후 실행 중…'; send('approve',ack&&ack.checked?'ack':'',(ok,t)=>{ approve.textContent=label; toast(t); }); }); }
@@ -713,7 +784,7 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
 <div class=plan-head><div><b class=plan-size>{pot}</b> <span class=dim>{items}개 항목 · 캐시·로그 일괄 삭제(영구)</span></div>
 <div class=plan-verdict><span class=dim>AI 검토</span> <b class="{verdict_class}">{verdict_text}</b> <span class=dim>{engine}</span></div></div>
 {stale}{sections}{risk_block}{plan_actions}</div>
-{sugg_block}
+{sugg_block}{leftovers_block}
 </main><div class=toast></div><script>{SCRIPT}</script></body></html>"#,
         id = esc(&p.id),
         created = esc(&p.created_at),
@@ -745,6 +816,11 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
         } else {
             ""
         },
+        leftovers_block = p
+            .agent_files
+            .as_ref()
+            .map(leftovers_html)
+            .unwrap_or_default(),
         risk_block = if risks.is_empty() {
             String::new()
         } else {
@@ -763,6 +839,31 @@ pub fn page(p: &Proposal, actions: &[Match], live: Option<&Live>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renders_agent_leftovers() {
+        let l = Leftovers {
+            bytes: 820_000_000,
+            files: 108,
+            groups: vec![Group {
+                project: Some("/w/<zine>".into()),
+                path: "/w/<zine>/outs".into(),
+                files: 108,
+                bytes: 819_700_000,
+                written: 3,
+                during_session: 105,
+                idle_days: 22.7,
+            }],
+            more: 2,
+            min_idle_days: 14.0,
+        };
+        let md = leftovers_md(&l).join("\n");
+        assert!(md.contains("- **819.7MB** `/w/<zine> → outs` — 파일 108개 · 기록 확인 3"));
+        assert!(md.contains("14일 넘게") && md.contains("외 2개 그룹"));
+        let html = leftovers_html(&l);
+        assert!(html.contains("<code>/w/&lt;zine&gt; → outs</code>"));
+        assert!(html.contains("<code>diskwarden agent-files</code>"));
+    }
 
     #[test]
     fn escapes_and_code_spans() {

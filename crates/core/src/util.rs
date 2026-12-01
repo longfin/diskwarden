@@ -1,8 +1,8 @@
 //! Small shared helpers.
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -67,6 +67,15 @@ pub fn gb(bytes: f64) -> String {
     format!("{:.2}GB", bytes / 1e9)
 }
 
+/// Like [`gb`], but in MB below 1GB.
+pub fn size(bytes: f64) -> String {
+    if bytes >= 1e9 {
+        gb(bytes)
+    } else {
+        format!("{:.1}MB", bytes / 1e6)
+    }
+}
+
 pub fn now() -> DateTime<Local> {
     Local::now()
 }
@@ -102,7 +111,17 @@ pub fn write_atomic(p: &Path, text: &str) -> Result<()> {
 }
 
 /// Run a command with stdin closed, capturing output, killing it after `timeout`.
-pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output> {
+pub fn run_with_timeout(cmd: Command, timeout: Duration) -> Result<Output> {
+    run_streaming(cmd, timeout, &mut |_| {})
+}
+
+/// [`run_with_timeout`], also handing each stdout line to `on_line` as it is
+/// written (on the calling thread, within the polling interval).
+pub fn run_streaming(
+    mut cmd: Command,
+    timeout: Duration,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -110,13 +129,19 @@ pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output> {
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to start {program}"))?;
-    let mut out = child.stdout.take().expect("piped stdout");
+    let out = child.stdout.take().expect("piped stdout");
     let mut err = child.stderr.take().expect("piped stderr");
     // Drain pipes on threads so a chatty child can't deadlock on a full pipe.
+    let (tx, rx) = mpsc::channel::<String>();
     let t_out = thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.read_to_end(&mut b);
-        b
+        let mut out = BufReader::new(out);
+        let (mut all, mut line) = (Vec::new(), Vec::new());
+        while out.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            // Nobody listens after a timeout; keep draining regardless.
+            let _ = tx.send(String::from_utf8_lossy(&line).trim_end().to_string());
+            all.append(&mut line);
+        }
+        all
     });
     let t_err = thread::spawn(move || {
         let mut b = Vec::new();
@@ -127,6 +152,7 @@ pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output> {
     // Poll fast first (most commands finish in milliseconds), back off to 200ms.
     let mut nap = Duration::from_millis(1);
     let status = loop {
+        rx.try_iter().for_each(|l| on_line(&l));
         if let Some(s) = child.try_wait()? {
             break s;
         }
@@ -138,9 +164,11 @@ pub fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output> {
         thread::sleep(nap);
         nap = (nap * 2).min(Duration::from_millis(200));
     };
+    let stdout = t_out.join().unwrap_or_default();
+    rx.try_iter().for_each(|l| on_line(&l));
     Ok(Output {
         status,
-        stdout: t_out.join().unwrap_or_default(),
+        stdout,
         stderr: t_err.join().unwrap_or_default(),
     })
 }
@@ -159,6 +187,18 @@ mod tests {
     #[test]
     fn ansi() {
         assert_eq!(strip_ansi("\x1b[1;32mok\x1b[0m"), "ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streams_lines_and_keeps_output() {
+        let mut c = Command::new("sh");
+        c.args(["-c", "printf 'a\\nb\\n'; printf 'tail'"]);
+        let mut seen = vec![];
+        let o =
+            run_streaming(c, Duration::from_secs(5), &mut |l| seen.push(l.to_string())).unwrap();
+        assert_eq!(seen, ["a", "b", "tail"]);
+        assert_eq!(o.stdout, b"a\nb\ntail");
     }
 
     #[cfg(unix)]

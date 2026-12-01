@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use diskwarden_core::actions::{self, Match};
 use diskwarden_core::util::{gb, run_with_timeout};
 use diskwarden_core::worktrees::Worktree;
-use diskwarden_core::{Status, TickOutcome, Warden, disk, report};
+use diskwarden_core::{ScanStage, Status, TickOutcome, Warden, disk, report};
 
 /// The proposal the window shows; "다시 스캔" switches it to the new one.
 type Shown = Arc<Mutex<String>>;
@@ -41,6 +41,8 @@ enum Ev {
     Worktrees(String),
     /// Worktrees removed by "모두 삭제": (path, freed).
     Removed(Vec<(String, String)>),
+    /// What the running scan is doing, for the sticky toast.
+    Progress(String),
     /// Another `diskwarden ui <id>` was started: show that proposal here.
     Raise(String),
 }
@@ -156,6 +158,9 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
                 }
                 window.set_minimized(false);
                 window.set_focus();
+            }
+            Event::UserEvent(Ev::Progress(text)) => {
+                let _ = webview.evaluate_script(&format!("__ms.progress({})", json!(text)));
             }
             Event::UserEvent(Ev::Removed(list)) => {
                 let _ = webview.evaluate_script(&format!("__ms.removed({})", json!(list)));
@@ -434,7 +439,14 @@ fn handle(
                     );
                 }
                 "rescan" => {
-                    let text = match s.tick(true)? {
+                    let mut progress = |stage: ScanStage| {
+                        let text = match stage {
+                            ScanStage::Mole(section) => format!("스캔 중 · {section}"),
+                            ScanStage::Judge => "스캔 끝 · AI 검토 중…".to_string(),
+                        };
+                        let _ = proxy.send_event(Ev::Progress(text));
+                    };
+                    let text = match s.tick_with(true, &mut progress)? {
                         TickOutcome::Proposed(p) | TickOutcome::AutoExecuted(p) => {
                             // We're already showing it: the tray shouldn't notify again.
                             s.mark_announced(&p.id);

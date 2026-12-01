@@ -12,7 +12,7 @@ use anyhow::{Result, bail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::util::{now, parse_size, run_with_timeout, strip_ansi, ts};
+use crate::util::{now, parse_size, run_streaming, run_with_timeout, strip_ansi, ts};
 
 static ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*([○⊙◎✓])\s+(.*)$").unwrap());
 static TOTAL: LazyLock<Regex> = LazyLock::new(|| {
@@ -121,6 +121,16 @@ pub fn parse_dry_run(text: &str) -> Result<Digest> {
     Ok(d)
 }
 
+/// The section a `➤ Name` header line opens.
+fn section_name(line: &str) -> Option<String> {
+    let name = strip_ansi(line)
+        .trim_start()
+        .strip_prefix('➤')?
+        .trim()
+        .to_string();
+    (!name.is_empty()).then_some(name)
+}
+
 pub struct Mole {
     pub bin: PathBuf,
 }
@@ -176,10 +186,20 @@ impl Mole {
 
     /// Preview only. Never deletes.
     pub fn scan(&self) -> Result<Digest> {
+        self.scan_with(&mut |_| {})
+    }
+
+    /// [`Mole::scan`], naming each section (`➤ Developer tools`) as Mole starts it.
+    pub fn scan_with(&self, on_section: &mut dyn FnMut(&str)) -> Result<Digest> {
         let t0 = now();
-        let o = run_with_timeout(
+        let o = run_streaming(
             self.command(&["clean", "--dry-run"]),
             Duration::from_secs(900),
+            &mut |line| {
+                if let Some(name) = section_name(line) {
+                    on_section(&name);
+                }
+            },
         )?;
         if !o.status.success() {
             bail!(
@@ -243,6 +263,16 @@ mod tests {
         );
         assert_eq!(d.review_only.len(), 3);
         assert_eq!(d.notes.len(), 1);
+    }
+
+    #[test]
+    fn reads_section_headers() {
+        assert_eq!(
+            section_name("\x1b[1;35m➤ Developer tools\x1b[0m").as_deref(),
+            Some("Developer tools")
+        );
+        assert_eq!(section_name("  ○ npm cache directory · 3 items"), None);
+        assert_eq!(section_name("➤ "), None);
     }
 
     #[test]

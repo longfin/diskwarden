@@ -28,6 +28,19 @@ pub struct Config {
     pub notify: bool,
     pub llm: LlmConfig,
     pub worktrees: WorktreeConfig,
+    pub agent_files: AgentFilesConfig,
+}
+
+/// Which agent leftovers ([`crate::agentfiles`]) a proposal lists for review.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentFilesConfig {
+    pub enabled: bool,
+    /// Hide groups smaller than this.
+    pub min_mb: f64,
+    /// Hide groups touched more recently than this: fresh output is likely still in use.
+    pub min_idle_days: f64,
+    pub max_groups: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +98,18 @@ impl Default for Config {
             notify: true,
             llm: LlmConfig::default(),
             worktrees: WorktreeConfig::default(),
+            agent_files: AgentFilesConfig::default(),
+        }
+    }
+}
+
+impl Default for AgentFilesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_mb: 50.0,
+            min_idle_days: 14.0,
+            max_groups: 8,
         }
     }
 }

@@ -3,8 +3,9 @@ use std::io::{BufRead, Write};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use diskwarden_core::actions::{self, Risk, display};
+use diskwarden_core::agentfiles;
 use diskwarden_core::judge::Verdict;
-use diskwarden_core::util::gb;
+use diskwarden_core::util::{gb, size};
 use diskwarden_core::{Status, TickOutcome, Warden, config, report, schedule};
 
 #[cfg(feature = "gui")]
@@ -74,6 +75,21 @@ enum Cmd {
         /// Skip the confirmation prompt
         #[arg(long)]
         yes: bool,
+    },
+    /// List leftovers coding agents produced, traced through their session transcripts (never deletes)
+    AgentFiles {
+        /// Hide groups smaller than this
+        #[arg(long, default_value_t = 1.0)]
+        min_mb: f64,
+        /// Hide groups touched more recently than this
+        #[arg(long, default_value_t = 0.0)]
+        min_idle_days: f64,
+        /// Show at most this many groups
+        #[arg(long, default_value_t = 40)]
+        top: usize,
+        /// Print the full report as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Register `tick` (and the tray at login) with the OS scheduler
     Install,
@@ -181,6 +197,12 @@ fn main() -> Result<()> {
             s.reject(&mut p)?;
         }
         Cmd::Worktrees { clean, yes } => worktrees(&s, clean, yes)?,
+        Cmd::AgentFiles {
+            min_mb,
+            min_idle_days,
+            top,
+            json,
+        } => agent_files(min_mb, min_idle_days, top, json)?,
         Cmd::Install => {
             for at in schedule::install(&s.cfg, &s.state, cfg!(feature = "gui"))? {
                 println!("installed {at}");
@@ -347,6 +369,48 @@ fn worktrees(s: &Warden, clean: bool, yes: bool) -> Result<()> {
         }
     }
     println!("확보 {}", gb(total as f64));
+    Ok(())
+}
+
+fn agent_files(min_mb: f64, min_idle_days: f64, top: usize, json: bool) -> Result<()> {
+    let r = agentfiles::scan_local()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&r)?);
+        return Ok(());
+    }
+    println!(
+        "에이전트 산출물 후보: {} · 파일 {}개 · 프로젝트 {}곳",
+        size(r.bytes as f64),
+        r.files,
+        r.projects
+    );
+    println!(
+        "근거: 세션 기록 {}개 ({}) · {}\n",
+        r.transcripts,
+        size(r.transcript_bytes as f64),
+        agentfiles::transcripts_root().display()
+    );
+    let notes = r.notes.clone();
+    let l = r.review(min_mb, min_idle_days, top);
+    for g in &l.groups {
+        println!(
+            "{:>9}  {}\n{:>9}  파일 {}개 · 기록 확인 {} / 세션 중 수정 추정 {} · {}일 전 수정",
+            size(g.bytes as f64),
+            g.label(),
+            "",
+            g.files,
+            g.written,
+            g.during_session,
+            g.idle_days
+        );
+    }
+    if l.more > 0 {
+        println!("… 외 {}개 그룹 (--top 으로 더 보기)", l.more);
+    }
+    for n in &notes {
+        println!("note: {n}");
+    }
+    println!("\n목록만 보여줍니다. 아무것도 삭제하지 않습니다.");
     Ok(())
 }
 

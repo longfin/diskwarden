@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{self, Action};
+use crate::agentfiles::{self, Leftovers};
 use crate::config::{self, Config};
 use crate::disk::{self, Growth, Sample};
 use crate::judge::{self, DiskInfo, Judgment, Verdict};
@@ -66,6 +67,9 @@ pub struct Proposal {
     pub disk: DiskInfo,
     pub digest: Digest,
     pub judgment: Judgment,
+    /// Agent leftovers worth a look. Listed only: no command here deletes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_files: Option<Leftovers>,
     pub status: Status,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_at: Option<String>,
@@ -112,6 +116,15 @@ pub enum TickOutcome {
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     last_scan: Option<String>,
+}
+
+/// Where a running scan is, for whoever is watching it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanStage {
+    /// Mole started this section of its dry run.
+    Mole(String),
+    /// Mole is done; the LLM is judging the plan.
+    Judge,
 }
 
 pub struct Warden {
@@ -309,6 +322,15 @@ impl Warden {
 
     // ------------------------------------------------------------ tick
     pub fn tick(&self, force: bool) -> Result<TickOutcome> {
+        self.tick_with(force, &mut |_| {})
+    }
+
+    /// [`Warden::tick`], reporting what a scan is doing as it goes.
+    pub fn tick_with(
+        &self,
+        force: bool,
+        progress: &mut dyn FnMut(ScanStage),
+    ) -> Result<TickOutcome> {
         // Overlapping scans would each file a proposal. A scheduled tick just
         // yields to the one already running; a user-asked scan says so.
         let _lock = match self.try_lock("scan", "스캔") {
@@ -330,7 +352,7 @@ impl Warden {
         ) else {
             return Ok(TickOutcome::Quiet);
         };
-        let p = match self.create_proposal(&reason, &sample, trend) {
+        let p = match self.create_proposal(&reason, &sample, trend, progress) {
             Ok(p) => p,
             Err(e) => {
                 self.log(&format!("scan failed: {e:#}"));
@@ -367,9 +389,17 @@ impl Warden {
         reason: &str,
         sample: &Sample,
         growth: Option<Growth>,
+        progress: &mut dyn FnMut(ScanStage),
     ) -> Result<Proposal> {
         self.log(&format!("scan start ({reason})"));
-        let digest = Mole::locate()?.scan()?;
+        let mole = Mole::locate()?;
+        // Independent of Mole and of the judgment, so it runs alongside both.
+        // Deterministic: these paths never reach the LLM.
+        let agent_scan = self.cfg.agent_files.enabled.then(|| {
+            let cfg = self.cfg.agent_files.clone();
+            std::thread::spawn(move || agentfiles::review(&cfg))
+        });
+        let digest = mole.scan_with(&mut |name| progress(ScanStage::Mole(name.to_string())))?;
         save_json(
             &self.state.join("state.json"),
             &State {
@@ -381,11 +411,21 @@ impl Warden {
             total: sample.total,
             growth,
         };
+        if self.cfg.llm.enabled {
+            progress(ScanStage::Judge);
+        }
         let llm = judge::llm(&digest, &disk, &self.cfg, &self.state)
             .inspect_err(|e| self.log(&format!("llm judge unavailable, using rules: {e}")))
             .ok();
         let mut judgment = judge::apply_guards(llm, judge::rules(&digest));
         judge::ground_sizes(&mut judgment, &digest);
+        let agent_files = agent_scan
+            .and_then(|h| h.join().ok())
+            .and_then(|r| {
+                r.inspect_err(|e| self.log(&format!("agent-files scan skipped: {e:#}")))
+                    .ok()
+            })
+            .filter(|l| !l.groups.is_empty());
         let t = now();
         let p = Proposal {
             id: format!(
@@ -398,6 +438,7 @@ impl Warden {
             disk,
             digest,
             judgment,
+            agent_files,
             status: Status::Pending,
             executed_at: None,
             executed_by: None,
@@ -722,6 +763,7 @@ pub(crate) mod tests {
             },
             judgment: judge::rules(&digest),
             digest,
+            agent_files: None,
             status: Status::Pending,
             executed_at: None,
             executed_by: None,
