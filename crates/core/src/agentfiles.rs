@@ -36,6 +36,9 @@ const SLACK_S: i64 = 120;
 /// Give up walking ignored directories of one repository after this many files.
 const MAX_WALK: usize = 100_000;
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// `git <these> <file>` succeeds only for a tracked file. Literal pathspecs:
+/// `[id].tsx` must not match a tracked `i.tsx` as a glob.
+const TRACKED: [&str; 4] = ["--literal-pathspecs", "ls-files", "--error-unmatch", "--"];
 /// Dependency and build output: regenerable, and Mole's territory, not ours.
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -110,18 +113,21 @@ pub struct Trashed {
     pub failed: Option<String>,
 }
 
-/// True when every entry under `dir` is one of `files` or a plain directory.
+/// True when every entry under `dir` is one of `files`, a plain directory,
+/// or a `.DS_Store` git does not track (Finder's bookkeeping, recreated on
+/// demand, and left behind by the "show in Finder" button next door).
 fn holds_only(dir: &Path, files: &HashSet<&Path>) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return false;
     };
     rd.into_iter().all(|e| {
         let Ok(e) = e else { return false };
+        let path = e.path();
         match e.file_type() {
-            Ok(t) if t.is_dir() => holds_only(&e.path(), files),
-            // Finder's own bookkeeping, recreated on demand.
+            Ok(t) if t.is_dir() => holds_only(&path, files),
             Ok(t) if t.is_file() => {
-                e.file_name() == ".DS_Store" || files.contains(e.path().as_path())
+                files.contains(path.as_path())
+                    || (e.file_name() == ".DS_Store" && git(&path, &TRACKED).is_none())
             }
             _ => false, // symlinks and anything unreadable
         }
@@ -213,20 +219,23 @@ fn system_trash(paths: &[PathBuf]) -> Result<()> {
     let Err(first) = trash::delete_all(paths) else {
         return Ok(());
     };
+    let why = first.to_string();
     #[cfg(target_os = "macos")]
-    {
+    let why = {
         use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        // Finder may have moved part of the batch before failing.
         let left: Vec<&PathBuf> = paths
             .iter()
             .filter(|p| p.symlink_metadata().is_ok())
             .collect();
         let mut ctx = trash::TrashContext::default();
         ctx.set_delete_method(DeleteMethod::NsFileManager);
-        if left.is_empty() || ctx.delete_all(left).is_ok() {
-            return Ok(());
+        match ctx.delete_all(left) {
+            Ok(()) => return Ok(()),
+            Err(e) => format!("{e} (Finder: {why})"),
         }
-    }
-    bail!("휴지통으로 옮기지 못했어요: {first}")
+    };
+    bail!("휴지통으로 옮기지 못했어요: {why}")
 }
 
 /// Re-scan, then move the group at `path` to the system Trash (recoverable;
@@ -640,10 +649,7 @@ pub fn scan(idx: &Index, exclude: &[PathBuf]) -> Result<Report> {
         // file whose only repository is that one counts as outside any.
         let mut top = p.parent().and_then(|d| toplevel(d, &mut cache));
         if top.is_some() && top.as_deref() == home.as_deref() {
-            // Literal: `[id].tsx` must not match a tracked `i.tsx` as a glob.
-            let tracked =
-                ["--literal-pathspecs", "ls-files", "--error-unmatch", "--"].map(OsStr::new);
-            if git(&p, &tracked).is_some() {
+            if git(&p, &TRACKED).is_some() {
                 continue; // a dotfile the person has since committed
             }
             top = None;
@@ -925,6 +931,12 @@ mod tests {
         write(&top.join("outs").join(".DS_Store"), "finder"); // doesn't count
         let t = trash_from(&r, &outs, 0.0, 2, &mut fake).unwrap();
         assert_eq!((t.bytes, t.files, t.whole_dir), (6, 2, true));
+        // ...unless the repository tracks it: then only the files may go.
+        run(&repo, &["add", "-f", "outs/.DS_Store"]);
+        let t = trash_from(&r, &outs, 0.0, 2, &mut fake).unwrap();
+        assert!(!t.whole_dir);
+        run(&repo, &["rm", "-q", "--cached", "outs/.DS_Store"]);
+        std::fs::remove_file(top.join("outs").join(".DS_Store")).unwrap();
         // A stray non-candidate keeps the directory and sends the files only.
         // (The fake moves nothing, so nothing is counted as moved.)
         write(&top.join("outs").join("keep.txt"), "");
@@ -939,7 +951,8 @@ mod tests {
             moved,
             vec![
                 vec![top.join("outs")],
-                vec![a.clone(), b.clone()],
+                vec![a.clone(), b.clone()], // tracked .DS_Store
+                vec![a.clone(), b.clone()], // stray keep.txt
                 vec![std::fs::canonicalize(&loose).unwrap()],
             ]
         );

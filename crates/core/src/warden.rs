@@ -769,26 +769,34 @@ impl Warden {
                         .map(|e| format!("; stopped early: {e}"))
                         .unwrap_or_default()
                 ));
-                let mut p = self.get(pid)?;
-                if let Some(l) = &mut p.agent_files {
-                    // Totals follow what the proposal listed, not the fresh scan.
-                    let (gone_bytes, gone_files) = match &t.failed {
-                        None => (shown.bytes, shown.files),
-                        Some(_) => (t.bytes.min(shown.bytes), t.files.min(shown.files)),
-                    };
-                    match &t.failed {
-                        // Gone from the list, so a reload doesn't offer it again.
-                        None => l.groups.retain(|g| g.path != path),
-                        Some(_) => {
-                            if let Some(g) = l.groups.iter_mut().find(|g| g.path == path) {
-                                g.bytes -= gone_bytes;
-                                g.files -= gone_files;
+                // The files have moved whatever happens to the bookkeeping
+                // (the disk may be full: the Trash frees nothing yet).
+                let update = || -> Result<()> {
+                    let mut p = self.get(pid)?;
+                    if let Some(l) = &mut p.agent_files {
+                        // Totals follow what the proposal listed, not the fresh scan.
+                        let (gone_bytes, gone_files) = match &t.failed {
+                            None => (shown.bytes, shown.files),
+                            Some(_) => (t.bytes.min(shown.bytes), t.files.min(shown.files)),
+                        };
+                        match &t.failed {
+                            // Gone from the list, so a reload doesn't offer it again.
+                            None => l.groups.retain(|g| g.path != path),
+                            Some(_) => {
+                                if let Some(g) = l.groups.iter_mut().find(|g| g.path == path) {
+                                    g.bytes -= gone_bytes;
+                                    g.files -= gone_files;
+                                }
                             }
                         }
+                        l.bytes = l.bytes.saturating_sub(gone_bytes);
+                        l.files = l.files.saturating_sub(gone_files);
+                        self.save(&p)?;
                     }
-                    l.bytes = l.bytes.saturating_sub(gone_bytes);
-                    l.files = l.files.saturating_sub(gone_files);
-                    self.save(&p)?;
+                    Ok(())
+                };
+                if let Err(e) = update() {
+                    self.log(&format!("agent files: proposal not updated: {e:#}"));
                 }
                 Ok(t)
             }
