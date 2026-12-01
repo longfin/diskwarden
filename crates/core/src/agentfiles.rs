@@ -113,6 +113,13 @@ pub struct Trashed {
     pub failed: Option<String>,
 }
 
+/// True only on git's positive answer that it does not track `file`: the
+/// listing succeeds and is empty. Any failure (no git, a timeout, a broken
+/// index) is not an answer.
+fn surely_untracked(file: &Path) -> bool {
+    git(file, &["--literal-pathspecs", "ls-files", "-z", "--"]).is_some_and(|o| o.is_empty())
+}
+
 /// True when every entry under `dir` is one of `files`, a plain directory,
 /// or a `.DS_Store` git does not track (Finder's bookkeeping, recreated on
 /// demand, and left behind by the "show in Finder" button next door).
@@ -127,7 +134,7 @@ fn holds_only(dir: &Path, files: &HashSet<&Path>) -> bool {
             Ok(t) if t.is_dir() => holds_only(&path, files),
             Ok(t) if t.is_file() => {
                 files.contains(path.as_path())
-                    || (e.file_name() == ".DS_Store" && git(&path, &TRACKED).is_none())
+                    || (e.file_name() == ".DS_Store" && surely_untracked(&path))
             }
             _ => false, // symlinks and anything unreadable
         }
