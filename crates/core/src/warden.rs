@@ -429,6 +429,11 @@ impl Warden {
                 r.inspect_err(|e| self.log(&format!("agent-files scan skipped: {e:#}")))
                     .ok()
             })
+            .inspect(|l| {
+                l.notes
+                    .iter()
+                    .for_each(|n| self.log(&format!("agent-files: {n}")))
+            })
             .filter(|l| !l.groups.is_empty());
         let t = now();
         let p = Proposal {

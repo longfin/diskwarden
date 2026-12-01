@@ -174,6 +174,7 @@ fn leftovers_md(l: &Leftovers) -> Vec<String> {
         )
     }));
     v.extend(leftovers_more(l).map(|m| format!("- {m}")));
+    v.extend(l.notes.iter().map(|n| format!("- 참고: {n}")));
     v
 }
 
@@ -190,6 +191,11 @@ fn leftovers_html(l: &Leftovers) -> String {
             )
         })
         .chain(leftovers_more(l).map(|m| format!("<li class=dim>{}</li>", inline(&m))))
+        .chain(
+            l.notes
+                .iter()
+                .map(|n| format!("<li class=dim>참고: {}</li>", esc(n))),
+        )
         .collect();
     format!(
         "<h2>{LEFTOVERS_TITLE} <span class=dim>({LEFTOVERS_NOTE})</span></h2>\
@@ -856,6 +862,7 @@ mod tests {
             }],
             more: 2,
             min_idle_days: 14.0,
+            notes: vec!["could not list /w/<x>".into()],
         };
         let md = leftovers_md(&l).join("\n");
         assert!(md.contains("- **819.7MB** `/w/<zine> → outs` — 파일 108개 · 기록 확인 3"));
@@ -863,6 +870,8 @@ mod tests {
         let html = leftovers_html(&l);
         assert!(html.contains("<code>/w/&lt;zine&gt; → outs</code>"));
         assert!(html.contains("<code>diskwarden agent-files</code>"));
+        assert!(md.contains("- 참고: could not list /w/<x>"));
+        assert!(html.contains("참고: could not list /w/&lt;x&gt;"));
     }
 
     #[test]

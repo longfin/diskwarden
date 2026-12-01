@@ -390,7 +390,6 @@ fn agent_files(min_mb: f64, min_idle_days: f64, top: usize, json: bool) -> Resul
         size(r.transcript_bytes as f64),
         agentfiles::transcripts_root().display()
     );
-    let notes = r.notes.clone();
     let l = r.review(min_mb, min_idle_days, top);
     for g in &l.groups {
         println!(
@@ -407,7 +406,7 @@ fn agent_files(min_mb: f64, min_idle_days: f64, top: usize, json: bool) -> Resul
     if l.more > 0 {
         println!("… 외 {}개 그룹 (--top 으로 더 보기)", l.more);
     }
-    for n in &notes {
+    for n in &l.notes {
         println!("note: {n}");
     }
     println!("\n목록만 보여줍니다. 아무것도 삭제하지 않습니다.");

@@ -15,6 +15,7 @@
 //!   ([`Evidence::Written`]) or when it was last modified while a session was
 //!   active in that repository ([`Evidence::DuringSession`], an inference).
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
@@ -130,6 +131,10 @@ pub struct Leftovers {
     /// Groups that passed the filter but were cut by `max_groups`.
     pub more: usize,
     pub min_idle_days: f64,
+    /// Why the list may be incomplete (a repository that could not be listed,
+    /// a walk that ran out of budget).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl Report {
@@ -147,6 +152,7 @@ impl Report {
             groups,
             more,
             min_idle_days,
+            notes: self.notes,
         }
     }
 }
@@ -262,9 +268,15 @@ pub fn index(root: &Path) -> Index {
     idx
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
+/// `git -C <dir> <args>`; when `dir` is a file, it runs in the file's
+/// directory with the file as the last argument.
+fn git<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Option<Vec<u8>> {
     let mut c = Command::new("git");
-    c.arg("-C").arg(dir).args(args);
+    if dir.is_file() {
+        c.arg("-C").arg(dir.parent()?).args(args).arg(dir);
+    } else {
+        c.arg("-C").arg(dir).args(args);
+    }
     // Bounded: a listing stuck on a dead mount or a hook must not stall the scan.
     let o = run_with_timeout(c, GIT_TIMEOUT).ok()?;
     o.status.success().then_some(o.stdout)
@@ -358,6 +370,10 @@ fn untracked(top: &Path) -> Option<(Vec<PathBuf>, bool)> {
             out.push(p);
         }
     }
+    // An untracked directory whose files are all ignored by pattern (`*.log`)
+    // comes back both collapsed and file by file.
+    out.sort();
+    out.dedup();
     Some((out, budget == 0))
 }
 
@@ -471,10 +487,14 @@ pub fn scan(idx: &Index, exclude: &[PathBuf]) -> Result<Report> {
         }
         // A dotfiles repository at $HOME is never listed (see below), so a
         // file whose only repository is that one counts as outside any.
-        let top = p
-            .parent()
-            .and_then(|d| toplevel(d, &mut cache))
-            .filter(|t| home.as_deref() != Some(t.as_path()));
+        let mut top = p.parent().and_then(|d| toplevel(d, &mut cache));
+        if top.is_some() && top.as_deref() == home.as_deref() {
+            let tracked = ["ls-files", "--error-unmatch", "--"].map(OsStr::new);
+            if git(&p, &tracked).is_some() {
+                continue; // a dotfile the person has since committed
+            }
+            top = None;
+        }
         match top {
             Some(top) => {
                 repos.entry(top).or_default();
@@ -658,7 +678,7 @@ mod tests {
         let cfg = tmp.path().join("claude");
         write(
             &repo.join(".gitignore"),
-            "outs/\nnode_modules/\n.env\nclones/\n",
+            "outs/\nnode_modules/\n.env\nclones/\n*.log\n",
         );
         write(&repo.join("src/main.rs"), "fn main() {}");
         run(&repo, &["init", "-q"]);
@@ -667,6 +687,9 @@ mod tests {
         write(&repo.join("outs/run2/b.bin"), "bb"); // same
         write(&repo.join("node_modules/x/index.js"), "x"); // dependency: skipped
         write(&repo.join("notes.md"), "n"); // untracked, written by the agent
+        // Ignored by pattern: git lists `logs/` and each file; count them once.
+        write(&repo.join("logs/a.log"), "l1");
+        write(&repo.join("logs/b.log"), "l2");
         write(&repo.join(".env"), "SECRET=1"); // hidden: no mtime inference
         // A nested checkout inside an ignored directory: its tracked files
         // belong to it, whether touched during a session or written by the agent.
@@ -711,12 +734,13 @@ mod tests {
             vec![
                 ("outs".to_string(), 2, 6, 0, 2),
                 ("tmp.txt".to_string(), 1, 5, 1, 0),
+                ("logs".to_string(), 2, 4, 0, 2),
                 ("notes.md".to_string(), 1, 1, 1, 0),
             ]
         );
         assert_eq!(r.groups[0].project.as_deref(), Some(top.to_str().unwrap()));
         assert_eq!(r.groups[1].project, None);
-        assert_eq!((r.projects, r.files, r.bytes), (1, 4, 12));
+        assert_eq!((r.projects, r.files, r.bytes), (1, 6, 16));
 
         // Without a session covering their mtime, only recorded writes remain.
         let idle = Index {
