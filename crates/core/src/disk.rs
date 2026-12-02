@@ -34,6 +34,10 @@ pub fn root() -> String {
     }
 }
 
+/// How often the tray and the review window re-read free space, so the two
+/// show the same "now" (at most this far apart).
+pub const LIVE_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// (available-to-user bytes, total bytes)
 #[cfg(unix)]
 pub fn usage(path: &str) -> Result<(u64, u64)> {
