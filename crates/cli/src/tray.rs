@@ -30,8 +30,9 @@ struct Items {
     quit: MenuItem,
 }
 
-/// While nothing is pending we only need to notice new proposals from `tick`.
-const REFRESH: Duration = Duration::from_secs(30);
+/// Also how often the menu-bar figure follows free space; the review window
+/// uses the same interval so the two agree.
+const REFRESH: Duration = disk::LIVE_REFRESH;
 
 pub fn run(s: Warden) -> Result<()> {
     s.register_tray()?;

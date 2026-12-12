@@ -7,7 +7,7 @@
 //! app, approving or rejecting the proposal.
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use diskwarden_core::actions::{self, Match};
@@ -22,7 +22,7 @@ type Shown = Arc<Mutex<String>>;
 type Found = Arc<Mutex<Option<Vec<Worktree>>>>;
 use serde_json::{Value, json};
 use tao::dpi::LogicalSize;
-use tao::event::{Event, WindowEvent};
+use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::WindowBuilder;
 use wry::WebViewBuilder;
@@ -112,14 +112,29 @@ pub fn run(s: Warden, id: &str) -> Result<()> {
         });
     }
 
+    // "여유 공간 (지금)" follows the disk like the menu-bar figure does; a
+    // fixed deadline, so a stream of window events can't keep postponing it.
+    let mut next_free = Instant::now() + disk::LIVE_REFRESH;
     event_loop.run(move |event, _, flow| {
-        *flow = ControlFlow::Wait;
+        *flow = ControlFlow::WaitUntil(next_free);
         let _held = &window_lock; // until the window's process exits
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => *flow = ControlFlow::Exit,
+            Event::NewEvents(StartCause::ResumeTimeReached { .. })
+            | Event::WindowEvent {
+                event: WindowEvent::Focused(true),
+                ..
+            } => {
+                let free = free_now();
+                if !free.is_empty() {
+                    let _ = webview.evaluate_script(&format!("__ms.free({})", json!(free)));
+                }
+                next_free = Instant::now() + disk::LIVE_REFRESH;
+                *flow = ControlFlow::WaitUntil(next_free);
+            }
             Event::UserEvent(Ev::Done {
                 req,
                 ok,
