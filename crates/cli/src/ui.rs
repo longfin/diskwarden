@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use diskwarden_core::actions::{self, Match};
-use diskwarden_core::util::{gb, run_with_timeout};
+use diskwarden_core::util::{gb, run_with_timeout, size};
 use diskwarden_core::worktrees::Worktree;
 use diskwarden_core::{ScanStage, Status, TickOutcome, Warden, disk, report};
 
@@ -428,6 +428,52 @@ fn handle(
                     };
                     reply(ok, text.into(), None);
                 }
+                // Agent leftovers: the page names a group; the core checks it
+                // is one this proposal lists and re-scans before moving anything.
+                "af-open" => {
+                    let path = s.agent_files_path(&pid, &id)?;
+                    // Reveal, never open: a group can be an agent-built .app
+                    // or other package, and opening that would run it.
+                    let mut c = if cfg!(target_os = "macos") {
+                        let mut c = std::process::Command::new("open");
+                        c.arg("-R").arg(&path);
+                        c
+                    } else {
+                        let dir = if path.is_dir() {
+                            path
+                        } else {
+                            path.parent().context("no folder")?.to_path_buf()
+                        };
+                        actions::Opener::Dir(dir).command()
+                    };
+                    let ok = c.status()?.success();
+                    let text = if ok {
+                        "열었어요"
+                    } else {
+                        "열지 못했어요"
+                    };
+                    reply(ok, text.into(), None);
+                }
+                "af-trash" => match s.trash_agent_files(&pid, &id) {
+                    Ok(t) => {
+                        let moved = format!("{} · 파일 {}개", size(t.bytes as f64), t.files);
+                        match t.failed {
+                            None => reply(
+                                true,
+                                format!(
+                                    "휴지통으로 옮김 · {moved} (휴지통을 비우면 공간이 확보돼요)"
+                                ),
+                                None,
+                            ),
+                            Some(e) => reply(
+                                false,
+                                format!("일부만 휴지통으로 옮김 · {moved} — 나머지는 그대로: {e}"),
+                                None,
+                            ),
+                        }
+                    }
+                    Err(e) => reply(false, format!("옮기지 않음 — {e:#}"), None),
+                },
                 "open-fda" => {
                     std::process::Command::new("open")
                         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")

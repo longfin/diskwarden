@@ -1,5 +1,7 @@
 //! Find leftover files that coding agents produced, using their session
-//! transcripts as provenance. Read-only: this module never deletes anything.
+//! transcripts as provenance. Scanning is read-only. The one thing that moves
+//! files is [`trash_group`]: on request, for one group, after a fresh scan,
+//! into the system Trash.
 //!
 //! Claude Code keeps one JSONL transcript per session under
 //! `~/.claude/projects/`. Each line carries the session `cwd` and a
@@ -20,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +36,9 @@ const SLACK_S: i64 = 120;
 /// Give up walking ignored directories of one repository after this many files.
 const MAX_WALK: usize = 100_000;
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
+/// `git <these> <file>` succeeds only for a tracked file. Literal pathspecs:
+/// `[id].tsx` must not match a tracked `i.tsx` as a glob.
+const TRACKED: [&str; 4] = ["--literal-pathspecs", "ls-files", "--error-unmatch", "--"];
 /// Dependency and build output: regenerable, and Mole's territory, not ours.
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -91,6 +96,169 @@ pub struct Group {
     pub during_session: usize,
     /// Days since the most recently modified file in the group was touched.
     pub idle_days: f64,
+    /// The files themselves. Only in a fresh scan: never stored in a proposal,
+    /// so nothing can be trashed from a stale list.
+    #[serde(skip)]
+    pub candidates: Vec<PathBuf>,
+}
+
+/// What [`trash_group`] moved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trashed {
+    pub bytes: u64,
+    pub files: usize,
+    /// The group's directory went as one item (it held nothing else).
+    pub whole_dir: bool,
+    /// Why it stopped early; `files` and `bytes` then cover what did move.
+    pub failed: Option<String>,
+}
+
+/// True only on git's positive answer that it does not track `file`: status
+/// reports it as untracked (`??`) or ignored (`!!`). Silence is not an answer
+/// (a tracked file prints nothing, and so does one whose directory was
+/// renamed in case only), and neither is a failure.
+fn surely_untracked(file: &Path) -> bool {
+    let args = [
+        "--literal-pathspecs",
+        "status",
+        "--porcelain",
+        "-z",
+        "--ignored",
+        "--",
+    ];
+    git(file, &args).is_some_and(|o| o.starts_with(b"?? ") || o.starts_with(b"!! "))
+}
+
+/// True when every entry under `dir` is one of `files`, a plain directory,
+/// or a `.DS_Store` git does not track (Finder's bookkeeping, recreated on
+/// demand, and left behind by the "show in Finder" button next door).
+fn holds_only(dir: &Path, files: &HashSet<&Path>) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    rd.into_iter().all(|e| {
+        let Ok(e) = e else { return false };
+        let path = e.path();
+        match e.file_type() {
+            Ok(t) if t.is_dir() => holds_only(&path, files),
+            Ok(t) if t.is_file() => {
+                files.contains(path.as_path())
+                    || (e.file_name() == ".DS_Store" && surely_untracked(&path))
+            }
+            _ => false, // symlinks and anything unreadable
+        }
+    })
+}
+
+/// Move one group of `report` to the Trash through `trash`, which receives
+/// either the group's directory (when it holds nothing but candidates) or the
+/// candidate files. Refuses a group that is no longer in the scan, that was
+/// touched within `min_idle_days`, or that now holds more files than the
+/// `shown_files` the person was looking at.
+pub fn trash_from(
+    report: &Report,
+    path: &str,
+    min_idle_days: f64,
+    shown_files: usize,
+    trash: &mut dyn FnMut(&[PathBuf]) -> Result<()>,
+) -> Result<Trashed> {
+    let g = report
+        .groups
+        .iter()
+        .find(|g| g.path == path)
+        .context("지금 스캔에서는 후보가 아니에요. 다시 스캔해 보세요")?;
+    if g.idle_days < min_idle_days {
+        bail!(
+            "그 사이에 수정된 파일이 있어요 ({}일 전). 다시 스캔해 보세요",
+            g.idle_days
+        );
+    }
+    if g.files > shown_files {
+        bail!(
+            "후보가 {shown_files}개에서 {}개로 늘었어요. 다시 스캔해서 확인해 주세요",
+            g.files
+        );
+    }
+    // Still regular files (not swapped for links since the scan a moment ago).
+    let files: Vec<(PathBuf, u64)> = g
+        .candidates
+        .iter()
+        .filter_map(|p| Some((p.clone(), stat(p)?.0)))
+        .collect();
+    if files.is_empty() {
+        bail!("옮길 파일이 없어요");
+    }
+    let dir = Path::new(&g.path);
+    let set: HashSet<&Path> = files.iter().map(|(p, _)| p.as_path()).collect();
+    // Only inside a repository: a loose group's directory can be a place like
+    // ~/Desktop that merely happens to hold nothing else right now.
+    let whole_dir = g.project.as_deref().is_some_and(|p| p != g.path)
+        && std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
+        && holds_only(dir, &set);
+    let mut done = Trashed {
+        bytes: 0,
+        files: 0,
+        whole_dir,
+        failed: None,
+    };
+    if whole_dir {
+        trash(&[dir.to_path_buf()])?;
+        done.files = files.len();
+        done.bytes = files.iter().map(|(_, b)| b).sum();
+        return Ok(done);
+    }
+    // One request per batch keeps the command line bounded.
+    for batch in files.chunks(200) {
+        let paths: Vec<PathBuf> = batch.iter().map(|(p, _)| p.clone()).collect();
+        let result = trash(&paths);
+        // Count what actually left, whatever the call reported: a failed
+        // batch may still have moved some of its files.
+        for (_, bytes) in batch.iter().filter(|(p, _)| stat(p).is_none()) {
+            done.files += 1;
+            done.bytes += bytes;
+        }
+        if let Err(e) = result {
+            if done.files == 0 {
+                return Err(e);
+            }
+            done.failed = Some(format!("{e:#}"));
+            break;
+        }
+    }
+    Ok(done)
+}
+
+/// The system Trash. On macOS Finder does it, which keeps "Put Back"; when
+/// Finder can't be asked (automation not allowed), the file manager API does
+/// it instead, without that menu item on some systems.
+fn system_trash(paths: &[PathBuf]) -> Result<()> {
+    let Err(first) = trash::delete_all(paths) else {
+        return Ok(());
+    };
+    let why = first.to_string();
+    #[cfg(target_os = "macos")]
+    let why = {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        // Finder may have moved part of the batch before failing.
+        let left: Vec<&PathBuf> = paths
+            .iter()
+            .filter(|p| p.symlink_metadata().is_ok())
+            .collect();
+        let mut ctx = trash::TrashContext::default();
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+        match ctx.delete_all(left) {
+            Ok(()) => return Ok(()),
+            Err(e) => format!("{e} (Finder: {why})"),
+        }
+    };
+    bail!("휴지통으로 옮기지 못했어요: {why}")
+}
+
+/// Re-scan, then move the group at `path` to the system Trash (recoverable;
+/// frees space only once the Trash is emptied).
+pub fn trash_group(path: &str, min_idle_days: f64, shown_files: usize) -> Result<Trashed> {
+    let report = scan_local()?;
+    trash_from(&report, path, min_idle_days, shown_files, &mut system_trash)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -456,6 +624,7 @@ fn groups(project: Option<&Path>, base: &Path, found: Vec<Found>, now_s: i64) ->
                     .filter(|f| f.evidence == Evidence::DuringSession)
                     .count(),
                 idle_days: ((now_s - newest).max(0) as f64 / 8640.0).round() / 10.0,
+                candidates: fs.into_iter().map(|f| f.path).collect(),
             }
         })
         .collect()
@@ -496,10 +665,7 @@ pub fn scan(idx: &Index, exclude: &[PathBuf]) -> Result<Report> {
         // file whose only repository is that one counts as outside any.
         let mut top = p.parent().and_then(|d| toplevel(d, &mut cache));
         if top.is_some() && top.as_deref() == home.as_deref() {
-            // Literal: `[id].tsx` must not match a tracked `i.tsx` as a glob.
-            let tracked =
-                ["--literal-pathspecs", "ls-files", "--error-unmatch", "--"].map(OsStr::new);
-            if git(&p, &tracked).is_some() {
+            if git(&p, &TRACKED).is_some() {
                 continue; // a dotfile the person has since committed
             }
             top = None;
@@ -630,6 +796,7 @@ mod tests {
             written: 0,
             during_session: 1,
             idle_days,
+            candidates: vec![],
         };
         let r = Report {
             groups: vec![
@@ -645,6 +812,17 @@ mod tests {
         let paths: Vec<_> = l.groups.iter().map(|g| g.label()).collect();
         assert_eq!(paths, ["/r → a", "/r → b"]);
         assert_eq!((l.bytes, l.files, l.more), (1_030_000_000, 3, 1));
+    }
+
+    /// Puts a temp directory in the real Trash: run by hand with `--ignored`.
+    #[test]
+    #[ignore]
+    fn real_trash_takes_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("diskwarden-trash-test");
+        write(&dir.join("a.bin"), "x");
+        trash::delete_all([&dir]).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -750,6 +928,62 @@ mod tests {
         assert_eq!(r.groups[0].project.as_deref(), Some(top.to_str().unwrap()));
         assert_eq!(r.groups[1].project, None);
         assert_eq!((r.projects, r.files, r.bytes), (1, 6, 16));
+
+        // Trash: `outs/` holds only candidates, so it goes as one directory;
+        // `logs` likewise; a single file goes as itself. Nothing is touched
+        // when the group was modified too recently or is not in the scan.
+        let mut moved: Vec<Vec<PathBuf>> = vec![];
+        let mut fake = |p: &[PathBuf]| {
+            moved.push(p.to_vec());
+            Ok(())
+        };
+        let outs = r.groups[0].path.clone();
+        assert!(
+            trash_from(&r, &outs, 1.0, 9, &mut fake).is_err(),
+            "too fresh"
+        );
+        assert!(trash_from(&r, "/no/such/group", 0.0, 9, &mut fake).is_err());
+        assert!(trash_from(&r, &outs, 0.0, 1, &mut fake).is_err(), "grew");
+        write(&top.join("outs").join(".DS_Store"), "finder"); // doesn't count
+        let t = trash_from(&r, &outs, 0.0, 2, &mut fake).unwrap();
+        assert_eq!((t.bytes, t.files, t.whole_dir), (6, 2, true));
+        // ...unless the repository tracks it: then only the files may go.
+        run(&repo, &["add", "-f", "outs/.DS_Store"]);
+        let t = trash_from(&r, &outs, 0.0, 2, &mut fake).unwrap();
+        assert!(!t.whole_dir);
+        run(&repo, &["rm", "-q", "--cached", "outs/.DS_Store"]);
+        std::fs::remove_file(top.join("outs").join(".DS_Store")).unwrap();
+        // A stray non-candidate keeps the directory and sends the files only.
+        // (The fake moves nothing, so nothing is counted as moved.)
+        write(&top.join("outs").join("keep.txt"), "");
+        let t = trash_from(&r, &outs, 0.0, 2, &mut fake).unwrap();
+        assert_eq!((t.files, t.whole_dir, t.failed), (0, false, None));
+        // Outside a repository, never the containing directory.
+        let t = trash_from(&r, &r.groups[1].path, 0.0, 1, &mut fake).unwrap();
+        assert!(!t.whole_dir);
+        let a = top.join("outs").join("run1").join("a.bin");
+        let b = top.join("outs").join("run2").join("b.bin");
+        assert_eq!(
+            moved,
+            vec![
+                vec![top.join("outs")],
+                vec![a.clone(), b.clone()], // tracked .DS_Store
+                vec![a.clone(), b.clone()], // stray keep.txt
+                vec![std::fs::canonicalize(&loose).unwrap()],
+            ]
+        );
+        // A batch that fails after moving part of it reports that part.
+        let mut half = |p: &[PathBuf]| {
+            std::fs::remove_file(&p[0])?;
+            bail!("finder said no")
+        };
+        let t = trash_from(&r, &outs, 0.0, 2, &mut half).unwrap();
+        assert_eq!((t.files, t.bytes), (1, 4));
+        assert!(t.failed.is_some_and(|e| e.contains("finder said no")));
+        assert!(!a.exists() && b.exists());
+        // Nothing moved at all is a plain error.
+        let mut none = |_: &[PathBuf]| bail!("no");
+        assert!(trash_from(&r, &outs, 0.0, 2, &mut none).is_err());
 
         // Without a session covering their mtime, only recorded writes remain.
         let idle = Index {

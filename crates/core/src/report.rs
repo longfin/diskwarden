@@ -1,7 +1,7 @@
 //! Proposal rendering: Markdown for terminals, and the interactive page shown
 //! in the review window (`diskwarden ui`). The page talks to Rust only via
 //! `window.ipc.postMessage({cmd, id})`; Rust answers with `__ms.done(...)`.
-use crate::actions::{Match, Risk, display, find, opener};
+use crate::actions::{Match, Opener, Risk, display, find, opener};
 use crate::agentfiles::{Group, Leftovers};
 use crate::disk::Growth;
 use crate::judge::{Judgment, Severity, Verdict, review_item};
@@ -184,23 +184,36 @@ fn leftovers_html(l: &Leftovers) -> String {
         .iter()
         .map(|g| {
             format!(
-                "<li><b class=num>{}</b> <code>{}</code><div class=dim>{}</div></li>",
-                size(g.bytes as f64),
-                esc(&g.label()),
-                esc(&group_detail(g))
+                r#"<div class="act af" data-id="{path}"><div><span class="t">{size}</span> <code>{label}</code></div>
+<div class="btns"><button data-cmd="af-open">{open}</button><button data-cmd="af-trash">휴지통으로</button></div>
+<div class="dim">{detail}</div></div>"#,
+                path = esc(&g.path),
+                size = size(g.bytes as f64),
+                label = esc(&g.label()),
+                open = esc(&Opener::Dir(Default::default()).label()),
+                detail = esc(&group_detail(g)),
             )
         })
-        .chain(leftovers_more(l).map(|m| format!("<li class=dim>{}</li>", inline(&m))))
+        .collect();
+    let extra: String = leftovers_more(l)
+        .map(|m| format!("<li class=dim>{}</li>", inline(&m)))
+        .into_iter()
         .chain(
             l.notes
                 .iter()
                 .map(|n| format!("<li class=dim>참고: {}</li>", esc(n))),
         )
         .collect();
+    let extra = if extra.is_empty() {
+        String::new()
+    } else {
+        format!("<ul>{extra}</ul>")
+    };
     format!(
-        "<h2>{LEFTOVERS_TITLE} <span class=dim>({LEFTOVERS_NOTE})</span></h2>\
-         <div class=card><div class=dim>{}</div><ul>{items}</ul></div>",
-        esc(&leftovers_scope(l))
+        r#"<h2>{LEFTOVERS_TITLE} <span class=dim>({LEFTOVERS_NOTE})</span></h2>
+<div class=card id=afs><div class=dim>{scope}</div>{items}<div class=dim id=afs-empty hidden>남은 후보가 없어요.</div>{extra}
+<div class=dim style="margin-top:8px"><b>휴지통으로</b>는 누르는 순간 다시 스캔해서, 지금도 후보인 파일만 옮겨요. 휴지통에서 되돌릴 수 있고, 휴지통을 비워야 공간이 확보됩니다.</div></div>"#,
+        scope = esc(&leftovers_scope(l)),
     )
 }
 
@@ -365,7 +378,7 @@ code{background:var(--code);padding:1px 5px;border-radius:4px;font-size:12px}
 .act.flash{background:color-mix(in srgb,var(--accent) 14%,transparent)}
 #acts:not(:has(.act)){display:none}
 [hidden]{display:none!important}
-#wts .act{padding:10px 0} .wt-held summary{display:block;padding:8px 0;color:var(--dim)} .wt-held .act:last-child{border-bottom:0}
+#wts .act,#afs .act{padding:10px 0} .wt-held summary{display:block;padding:8px 0;color:var(--dim)} .wt-held .act:last-child{border-bottom:0}
 .plan-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px}
 .toast{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none}
 .toast.show{opacity:.95}
@@ -456,6 +469,12 @@ __ms.wts=html=>{ const box=$('#wts'); if(!box) return; box.innerHTML=html;
 // rmwt-all reports each removal as [path, freed].
 __ms.removed=list=>list.forEach(([p,freed])=>{ const row=$$('#wt-safe .act').find(r=>r.dataset.id===p); if(row) finish(row,freed); });
 $$('[data-cmd=open-fda]').forEach(b=>b.onclick=()=>send('open-fda','',(ok,t)=>toast(t)));
+// Agent leftovers: show the folder, or move the group to the Trash (two presses).
+$$('#afs .act').forEach(row=>{ const id=row.dataset.id;
+  const o=$('button[data-cmd=af-open]',row); if(o) o.onclick=()=>send('af-open',id,(ok,t)=>toast(t));
+  const b=$('button[data-cmd=af-trash]',row); if(!b) return; const label=b.textContent;
+  b.onclick=()=>arm(b,label,()=>{ b.textContent='옮기는 중…'; send('af-trash',id,(ok,t)=>{ b.textContent=label; toast(t);
+    if(ok){ row.remove(); if(!$('#afs .act')) $('#afs-empty').hidden=false; } }); }); });
 const rescan=$('#rescan'); if(rescan) rescan.onclick=()=>{ rescan.textContent='스캔 중… (1분쯤 걸려요)'; toast('스캔 중…',true); send('rescan','',(ok,t)=>{ rescan.textContent='다시 스캔'; toast(t); }); };
 const ack=$('#ack'), approve=$('#approve');
 if(ack&&approve){ approve.dataset.locked='1'; approve.disabled=true; ack.onchange=()=>{ approve.disabled=!ack.checked; approve.dataset.locked=ack.checked?'':'1'; }; }
@@ -859,6 +878,7 @@ mod tests {
                 written: 3,
                 during_session: 105,
                 idle_days: 22.7,
+                candidates: vec![],
             }],
             more: 2,
             min_idle_days: 14.0,
@@ -869,6 +889,8 @@ mod tests {
         assert!(md.contains("14일 넘게") && md.contains("외 2개 그룹"));
         let html = leftovers_html(&l);
         assert!(html.contains("<code>/w/&lt;zine&gt; → outs</code>"));
+        assert!(html.contains(r#"data-id="/w/&lt;zine&gt;/outs""#));
+        assert_eq!(html.matches(r#"data-cmd="af-trash""#).count(), 1);
         assert!(html.contains("<code>diskwarden agent-files</code>"));
         assert!(md.contains("- 참고: could not list /w/<x>"));
         assert!(html.contains("참고: could not list /w/&lt;x&gt;"));

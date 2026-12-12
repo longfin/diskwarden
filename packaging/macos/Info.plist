@@ -16,6 +16,8 @@
   <!-- Menu-bar app: no Dock icon, no app menu. -->
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <!-- Moving agent leftovers to the Trash goes through Finder ("Put Back"). -->
+  <key>NSAppleEventsUsageDescription</key><string>diskwarden asks Finder to move the files you choose to the Trash, so they can be put back.</string>
   <key>NSHumanReadableCopyright</key><string>MIT License</string>
 </dict>
 </plist>

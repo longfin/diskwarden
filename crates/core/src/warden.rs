@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::{self, Action};
-use crate::agentfiles::{self, Leftovers};
+use crate::agentfiles::{self, Leftovers, Trashed};
 use crate::config::{self, Config};
 use crate::disk::{self, Growth, Sample};
 use crate::judge::{self, DiskInfo, Judgment, Verdict};
@@ -723,6 +723,85 @@ impl Warden {
             }
             Err(e) => {
                 self.log(&format!("worktree kept: {}: {e:#}", wt.path.display()));
+                Err(e)
+            }
+        }
+    }
+
+    /// One agent-leftover group as this proposal lists it, with the idle
+    /// threshold it was listed under. Only groups the proposal lists can be
+    /// shown or trashed from the page.
+    fn listed_agent_group(&self, pid: &str, path: &str) -> Result<(agentfiles::Group, f64)> {
+        let l = self
+            .get(pid)?
+            .agent_files
+            .context("이 제안에는 산출물 후보가 없어요")?;
+        let g = l.groups.into_iter().find(|g| g.path == path);
+        Ok((g.context("이 제안에 없는 항목이에요")?, l.min_idle_days))
+    }
+
+    /// The path to reveal for one agent-leftover group of this proposal.
+    pub fn agent_files_path(&self, pid: &str, path: &str) -> Result<PathBuf> {
+        let (g, _) = self.listed_agent_group(pid, path)?;
+        let path = PathBuf::from(g.path);
+        if std::fs::symlink_metadata(&path).is_err() {
+            bail!("더 이상 없어요");
+        }
+        Ok(path)
+    }
+
+    /// Move one agent-leftover group of this proposal to the Trash. The files
+    /// come from a fresh scan made now, never from the stored proposal; a
+    /// group touched since the proposal's idle threshold, or grown since it
+    /// was listed, is refused.
+    pub fn trash_agent_files(&self, pid: &str, path: &str) -> Result<Trashed> {
+        let (shown, min_idle) = self.listed_agent_group(pid, path)?;
+        let _lock = self.try_lock("agent-files-trash", "산출물 정리")?;
+        match agentfiles::trash_group(path, min_idle, shown.files) {
+            Ok(t) => {
+                self.log(&format!(
+                    "agent files trashed: {path} ({} files, {}{}{})",
+                    t.files,
+                    gb(t.bytes as f64),
+                    if t.whole_dir { ", whole directory" } else { "" },
+                    t.failed
+                        .as_ref()
+                        .map(|e| format!("; stopped early: {e}"))
+                        .unwrap_or_default()
+                ));
+                // The files have moved whatever happens to the bookkeeping
+                // (the disk may be full: the Trash frees nothing yet).
+                let update = || -> Result<()> {
+                    let mut p = self.get(pid)?;
+                    if let Some(l) = &mut p.agent_files {
+                        // Totals follow what the proposal listed, not the fresh scan.
+                        let (gone_bytes, gone_files) = match &t.failed {
+                            None => (shown.bytes, shown.files),
+                            Some(_) => (t.bytes.min(shown.bytes), t.files.min(shown.files)),
+                        };
+                        match &t.failed {
+                            // Gone from the list, so a reload doesn't offer it again.
+                            None => l.groups.retain(|g| g.path != path),
+                            Some(_) => {
+                                if let Some(g) = l.groups.iter_mut().find(|g| g.path == path) {
+                                    g.bytes -= gone_bytes;
+                                    g.files -= gone_files;
+                                }
+                            }
+                        }
+                        l.bytes = l.bytes.saturating_sub(gone_bytes);
+                        l.files = l.files.saturating_sub(gone_files);
+                        self.save(&p)?;
+                    }
+                    Ok(())
+                };
+                if let Err(e) = update() {
+                    self.log(&format!("agent files: proposal not updated: {e:#}"));
+                }
+                Ok(t)
+            }
+            Err(e) => {
+                self.log(&format!("agent files kept: {path}: {e:#}"));
                 Err(e)
             }
         }
